@@ -54,6 +54,8 @@ static void Save_SetExtraChunkKeys(SaveData *saveData, int idx, u32 key0, u32 ke
 static BOOL SaveDetectFlash(void);
 static s32 FlashWriteChunk(u32 offset, void *data, u32 size);
 static BOOL FlashLoadChunk(u32 offset, void *data, u32 size);
+static BOOL FlashWriteChunkNonFatal(u32 offset, void *data, u32 size);
+static BOOL FlashLoadChunkNonFatal(u32 offset, void *data, u32 size);
 static void FlashWriteCommandCallback(void *arg);
 static s32 FlashWriteChunkInternal(u32 offset, void *data, u32 size);
 static BOOL WaitFlashWrite(s32 lockId, BOOL checkResult, BOOL *resultSuccess);
@@ -916,6 +918,57 @@ int WriteExtraSaveChunk(SaveData *saveData, int idx, void *data) {
     return 3;
 }
 
+int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data) {
+    const struct ExtraSaveChunkHeader *hdr;
+    u32 dataSize;
+    u32 size;
+    u32 firstSector;
+    u32 secondSector;
+    BOOL ok1;
+    BOOL ok2;
+
+    if (saveData == NULL || data == NULL || idx < 0 || idx >= gNumExtraSaveChunkHeaders) {
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+    hdr = &gExtraSaveChunkHeaders[idx];
+    if (hdr->id != idx) {
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
+    dataSize = hdr->sizeFunc();
+    size = dataSize + sizeof(struct SaveArrayFooter);
+
+    Sys_SetSleepDisableFlag(1);
+    CreateChunkFooter(saveData, data, idx, dataSize);
+    if (!ValidateChunk(saveData, data, idx, dataSize)) {
+        Sys_ClearSleepDisableFlag(1);
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
+    if (saveData->lastGoodSaveSlot == 1) {
+        firstSector = hdr->sector;
+        secondSector = hdr->sector + 64;
+    } else {
+        firstSector = hdr->sector + 64;
+        secondSector = hdr->sector;
+    }
+
+    ok1 = FlashWriteChunkNonFatal(firstSector * SAVE_SECTOR_SIZE, data, size);
+    ok2 = FlashWriteChunkNonFatal(secondSector * SAVE_SECTOR_SIZE, data, size);
+    Sys_ClearSleepDisableFlag(1);
+
+    if (ok1 || ok2) {
+        saveData->lastGoodSaveNo++;
+        if (ok2) {
+            saveData->lastGoodSaveSlot = (secondSector == hdr->sector) ? 0u : 1u;
+        } else {
+            saveData->lastGoodSaveSlot = (firstSector == hdr->sector) ? 0u : 1u;
+        }
+        return WRITE_STATUS_SUCCESS;
+    }
+    return WRITE_STATUS_TOTAL_FAIL;
+}
+
 int WriteExtraSaveChunkKeyed(SaveData *saveData, int idx, void *data) {
     const struct ExtraSaveChunkHeader *hdr;
     u32 size;
@@ -1005,6 +1058,112 @@ void *ReadExtraSaveChunk(SaveData *saveData, enum HeapID heapID, int idx, int *r
     saveData->lastGoodSaveSlot = 0;
     saveData->lastGoodSaveNo = 0;
     return ret;
+}
+
+void *ReadExtraSaveChunkNonFatal(SaveData *saveData, enum HeapID heapID, int idx, int *ret_p) {
+    const struct ExtraSaveChunkHeader *hdr;
+    u32 dataSize;
+    u32 size;
+    void *ret;
+    BOOL read1;
+    BOOL read2;
+    BOOL valid1;
+    BOOL valid2;
+    u32 saveno1;
+    u32 saveno2;
+
+    if (ret_p != NULL) {
+        *ret_p = LOAD_STATUS_TOTAL_FAIL;
+    }
+    if (saveData == NULL || idx < 0 || idx >= gNumExtraSaveChunkHeaders) {
+        return NULL;
+    }
+    hdr = &gExtraSaveChunkHeaders[idx];
+    if (hdr->id != idx) {
+        return NULL;
+    }
+
+    dataSize = hdr->sizeFunc();
+    size = dataSize + sizeof(struct SaveArrayFooter);
+    ret = Heap_Alloc(heapID, size);
+    if (ret == NULL) {
+        return NULL;
+    }
+
+    read1 = FlashLoadChunkNonFatal(hdr->sector * SAVE_SECTOR_SIZE, ret, size);
+    valid1 = read1 && ValidateChunk(saveData, ret, idx, dataSize);
+    saveno1 = valid1 ? SaveArray_GetFooterSaveNo(ret, dataSize) : 0u;
+
+    read2 = FlashLoadChunkNonFatal((hdr->sector + 64) * SAVE_SECTOR_SIZE, ret, size);
+    valid2 = read2 && ValidateChunk(saveData, ret, idx, dataSize);
+    saveno2 = valid2 ? SaveArray_GetFooterSaveNo(ret, dataSize) : 0u;
+
+    if (valid1 && !valid2) {
+        if (!FlashLoadChunkNonFatal(hdr->sector * SAVE_SECTOR_SIZE, ret, size)
+            || !ValidateChunk(saveData, ret, idx, dataSize)) {
+            Heap_Free(ret);
+            if (ret_p != NULL) {
+                *ret_p = LOAD_STATUS_TOTAL_FAIL;
+            }
+            return NULL;
+        }
+        saveData->lastGoodSaveSlot = 0;
+        saveData->lastGoodSaveNo = saveno1;
+        if (ret_p != NULL) {
+            *ret_p = LOAD_STATUS_IS_GOOD;
+        }
+        return ret;
+    }
+    if (!valid1 && valid2) {
+        saveData->lastGoodSaveSlot = 1;
+        saveData->lastGoodSaveNo = saveno2;
+        if (ret_p != NULL) {
+            *ret_p = LOAD_STATUS_IS_GOOD;
+        }
+        return ret;
+    }
+    if (valid1 && valid2) {
+        if (SaveCounterCompare(saveno1, saveno2) != -1) {
+            if (FlashLoadChunkNonFatal(hdr->sector * SAVE_SECTOR_SIZE, ret, size)
+                && ValidateChunk(saveData, ret, idx, dataSize)) {
+                saveData->lastGoodSaveSlot = 0;
+                saveData->lastGoodSaveNo = saveno1;
+                if (ret_p != NULL) {
+                    *ret_p = LOAD_STATUS_IS_GOOD;
+                }
+                return ret;
+            }
+            if (FlashLoadChunkNonFatal((hdr->sector + 64) * SAVE_SECTOR_SIZE, ret, size)
+                && ValidateChunk(saveData, ret, idx, dataSize)) {
+                saveData->lastGoodSaveSlot = 1;
+                saveData->lastGoodSaveNo = saveno2;
+                if (ret_p != NULL) {
+                    *ret_p = LOAD_STATUS_IS_GOOD;
+                }
+                return ret;
+            }
+            Heap_Free(ret);
+            if (ret_p != NULL) {
+                *ret_p = LOAD_STATUS_TOTAL_FAIL;
+            }
+            return NULL;
+        } else {
+            saveData->lastGoodSaveSlot = 1;
+            saveData->lastGoodSaveNo = saveno2;
+            if (ret_p != NULL) {
+                *ret_p = LOAD_STATUS_IS_GOOD;
+            }
+            return ret;
+        }
+    }
+
+    Heap_Free(ret);
+    saveData->lastGoodSaveSlot = 0;
+    saveData->lastGoodSaveNo = 0;
+    if (ret_p != NULL) {
+        *ret_p = (!read1 && !read2) ? LOAD_STATUS_TOTAL_FAIL : LOAD_STATUS_NOT_EXIST;
+    }
+    return NULL;
 }
 
 void *ReadExtraSaveChunkKeyed(SaveData *saveData, enum HeapID heapID, int idx, int *ret_p, int *ret2_p) {
@@ -1131,6 +1290,44 @@ static BOOL FlashLoadChunk(u32 offset, void *data, u32 size) {
         Heap_Free(sSaveDataPtr);
         ShowSaveDataReadError(HEAP_ID_1);
     }
+    return result;
+}
+
+static BOOL FlashLoadChunkNonFatal(u32 offset, void *data, u32 size) {
+    s32 lock;
+    BOOL result;
+
+    lock = OS_GetLockID();
+    if (lock == OS_LOCK_ID_ERROR) {
+        return FALSE;
+    }
+    CARD_LockBackup(lock);
+    CARD_ReadBackupAsync(offset, data, size, NULL, NULL);
+    result = CARD_WaitBackupAsync();
+    CARD_UnlockBackup(lock);
+    OS_ReleaseLockID(lock);
+    return result;
+}
+
+static BOOL FlashWriteChunkNonFatal(u32 offset, void *data, u32 size) {
+    s32 lock;
+    BOOL result;
+    u32 probeWord;
+
+    lock = OS_GetLockID();
+    if (lock == OS_LOCK_ID_ERROR) {
+        return FALSE;
+    }
+    CARD_LockBackup(lock);
+    if (!CARD_ReadBackup(0, &probeWord, sizeof(u32))) {
+        CARD_UnlockBackup(lock);
+        OS_ReleaseLockID(lock);
+        return FALSE;
+    }
+    CARD_WriteAndVerifyBackupAsync(offset, data, size, NULL, NULL);
+    result = CARD_WaitBackupAsync();
+    CARD_UnlockBackup(lock);
+    OS_ReleaseLockID(lock);
     return result;
 }
 

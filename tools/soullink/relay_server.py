@@ -66,6 +66,7 @@ DEFAULT_PORT = 43383
 DEFAULT_MAX_ROOM_SIZE = 2
 DEFAULT_SEND_QUEUE_SIZE = 256
 DEFAULT_WRITE_TIMEOUT = 10.0
+DEFAULT_CLOSE_TIMEOUT = 1.0
 
 FORWARDABLE_PACKET_TYPES = frozenset(
     {
@@ -97,7 +98,12 @@ class RelayClient:
     status_seq: int = 0
 
     def enqueue(self, frame: bytes) -> bool:
-        """Queue a framed packet for asynchronous TCP delivery with backpressure."""
+        """Queue a framed packet for asynchronous TCP delivery.
+
+        If the outbound queue fills up, disconnect the slow client cleanly
+        instead of silently discarding older frames (which would corrupt
+        multi-chunk FULL_SNAPSHOT transfers).
+        """
         if self.closed:
             return False
         try:
@@ -105,37 +111,41 @@ class RelayClient:
             return True
         except asyncio.QueueFull:
             logger.warning(
-                "Send queue full for client #%d (%s); dropping oldest packet",
+                "Send queue full (%d) for client #%d (%s); disconnecting slow client for clean resync",
+                self.send_queue.maxsize,
                 self.client_id,
                 self.peer_addr,
             )
-            try:
-                self.send_queue.get_nowait()
-                self.send_queue.put_nowait(frame)
-                return True
-            except (asyncio.QueueEmpty, asyncio.QueueFull):
-                return False
+            self.request_close(abort=True)
+            return False
 
     def next_status_seq(self) -> int:
         self.status_seq = (self.status_seq + 1) & 0xFFFF
         return self.status_seq
 
-    def request_close(self) -> None:
-        if self.closed:
+    def request_close(self, abort: bool = False) -> None:
+        if self.closed and not abort:
             return
         self.closed = True
-        try:
-            self.send_queue.put_nowait(None)
-        except asyncio.QueueFull:
+        if abort and self.writer_task is not None and not self.writer_task.done():
+            self.writer_task.cancel()
+        else:
             try:
-                self.send_queue.get_nowait()
                 self.send_queue.put_nowait(None)
-            except (asyncio.QueueEmpty, asyncio.QueueFull):
-                pass
+            except asyncio.QueueFull:
+                if self.writer_task is not None and not self.writer_task.done():
+                    self.writer_task.cancel()
         try:
             self.writer.close()
         except Exception:
             pass
+        if abort:
+            transport = self.writer.transport
+            if transport is not None:
+                try:
+                    transport.abort()
+                except Exception:
+                    pass
 
 
 async def read_framed_packet(
@@ -178,11 +188,15 @@ class SoulLinkRelayServer:
         port: int = DEFAULT_PORT,
         max_room_size: int = DEFAULT_MAX_ROOM_SIZE,
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
+        close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
+        send_queue_size: int = DEFAULT_SEND_QUEUE_SIZE,
     ) -> None:
         self.host = host
         self.port = port
         self.max_room_size = max(2, int(max_room_size))
         self.write_timeout = write_timeout
+        self.close_timeout = close_timeout
+        self.send_queue_size = max(1, int(send_queue_size))
 
         self._server: Optional[asyncio.AbstractServer] = None
         self._rooms: dict[str, list[RelayClient]] = {}
@@ -243,7 +257,10 @@ class SoulLinkRelayServer:
             await asyncio.gather(*tasks, return_exceptions=True)
 
         if self._server is not None:
-            await self._server.wait_closed()
+            try:
+                await asyncio.wait_for(self._server.wait_closed(), timeout=self.close_timeout)
+            except asyncio.TimeoutError:
+                pass
             self._server = None
 
         self._rooms.clear()
@@ -325,6 +342,7 @@ class SoulLinkRelayServer:
         peers = self._rooms.setdefault(room_code, [])
 
         # Reconnect replacement: if same non-zero trainerId already exists, replace cleanly.
+        replaced_stale = False
         if trainer_id != 0:
             stale_peers = [p for p in peers if p.trainer_id == trainer_id and p is not client]
             for stale in stale_peers:
@@ -338,6 +356,7 @@ class SoulLinkRelayServer:
                 stale.replaced = True
                 peers.remove(stale)
                 stale.request_close()
+                replaced_stale = True
 
         if len(peers) >= self.max_room_size:
             logger.warning(
@@ -361,6 +380,25 @@ class SoulLinkRelayServer:
                 )
             )
             return False
+
+        # Pulse partnerOnline=0 to surviving peer(s) before broadcasting the new
+        # partnerOnline=1 status so surviving ROMs perform a clean full resync.
+        if replaced_stale and peers:
+            pulse_payload = RelayStatusPayload(
+                connected_to_relay=1,
+                partner_online=0,
+                peer_count=len(peers),
+            )
+            for surviving in list(peers):
+                if not surviving.closed:
+                    surviving.enqueue(
+                        pack_packet(
+                            pulse_payload,
+                            pkt_type=SL_PKT_RELAY_STATUS,
+                            seq=surviving.next_status_seq(),
+                            flags=0,
+                        )
+                    )
 
         client.room_code = room_code
         client.trainer_id = trainer_id
@@ -426,6 +464,7 @@ class SoulLinkRelayServer:
             peer_addr=peer_addr,
             reader=reader,
             writer=writer,
+            send_queue=asyncio.Queue(maxsize=self.send_queue_size),
         )
         self._clients.add(client)
         client.writer_task = asyncio.create_task(self._writer_loop(client))
@@ -474,11 +513,22 @@ class SoulLinkRelayServer:
             client.request_close()
             if client.writer_task is not None:
                 try:
-                    await asyncio.wait_for(client.writer_task, timeout=1.0)
+                    await asyncio.wait_for(client.writer_task, timeout=self.close_timeout)
                 except (asyncio.TimeoutError, asyncio.CancelledError):
                     client.writer_task.cancel()
+                    try:
+                        await client.writer_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
             try:
-                await writer.wait_closed()
+                await asyncio.wait_for(writer.wait_closed(), timeout=self.close_timeout)
+            except asyncio.TimeoutError:
+                transport = writer.transport
+                if transport is not None:
+                    try:
+                        transport.abort()
+                    except Exception:
+                        pass
             except Exception:
                 pass
             self._clients.discard(client)

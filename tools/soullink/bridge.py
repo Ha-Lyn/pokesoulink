@@ -47,14 +47,17 @@ try:
         SL_MAILBOX_TX_OFFSET,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
+        SL_MB_OFF_ROM_HEARTBEAT,
         SL_MB_OFF_ROOM_CODE,
         SL_MB_OFF_RX_READ_IDX,
         SL_MB_OFF_RX_WRITE_IDX,
+        SL_MB_OFF_SESSION_GEN,
         SL_MB_OFF_TX_READ_IDX,
         SL_MB_OFF_TX_WRITE_IDX,
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
         SoulLinkPacketHeader,
         advance_ring_idx,
@@ -66,6 +69,7 @@ try:
         ring_used,
         ring_write_slices,
         unpack_packet,
+        validate_room_code,
     )
     from .relay_server import read_framed_packet
 except ImportError:
@@ -87,14 +91,17 @@ except ImportError:
         SL_MAILBOX_TX_OFFSET,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
+        SL_MB_OFF_ROM_HEARTBEAT,
         SL_MB_OFF_ROOM_CODE,
         SL_MB_OFF_RX_READ_IDX,
         SL_MB_OFF_RX_WRITE_IDX,
+        SL_MB_OFF_SESSION_GEN,
         SL_MB_OFF_TX_READ_IDX,
         SL_MB_OFF_TX_WRITE_IDX,
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
         SoulLinkPacketHeader,
         advance_ring_idx,
@@ -106,10 +113,16 @@ except ImportError:
         ring_used,
         ring_write_slices,
         unpack_packet,
+        validate_room_code,
     )
     from relay_server import read_framed_packet  # type: ignore[no-redef]
 
 logger = logging.getLogger("soullink.bridge")
+
+MAX_RX_PENDING = 512
+DEFAULT_RX_STALL_TIMEOUT = 15.0
+DEFAULT_SEND_TIMEOUT = 5.0
+DEFAULT_CLOSE_TIMEOUT = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -571,13 +584,24 @@ class BridgeStateTracker:
             "partner": self.partner,
         }
 
-    def save_json(self) -> None:
+    def save_json(self) -> bool:
         if self.state_file is None:
-            return
-        self.state_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.state_file.with_suffix(self.state_file.suffix + ".tmp")
-        tmp_path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-        os.replace(tmp_path, self.state_file)
+            return False
+        tmp_path: Optional[Path] = None
+        try:
+            self.state_file.parent.mkdir(parents=True, exist_ok=True)
+            tmp_path = self.state_file.with_suffix(self.state_file.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.state_file)
+            return True
+        except OSError as exc:
+            logger.warning("Failed to write state mirror '%s': %s", self.state_file, exc)
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            return False
 
 
 # ---------------------------------------------------------------------------
@@ -600,17 +624,25 @@ class SoulLinkBridge:
         state_file: Optional[str | Path] = None,
         reconnect_base: float = 0.25,
         reconnect_max: float = 10.0,
+        max_rx_pending: int = MAX_RX_PENDING,
+        rx_stall_timeout: float = DEFAULT_RX_STALL_TIMEOUT,
+        send_timeout: float = DEFAULT_SEND_TIMEOUT,
+        close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
     ) -> None:
         self.backend = backend
         self.relay_host = relay_host
         self.relay_port = relay_port
-        self.room = room
+        self.room = validate_room_code(room) if room is not None else None
         self.poll_interval = max(0.002, poll_interval)
         self.inspect = inspect
         self.inspect_callback = inspect_callback
         self.tracker = BridgeStateTracker(state_file=state_file)
         self.reconnect_base = reconnect_base
         self.reconnect_max = reconnect_max
+        self.max_rx_pending = max(1, int(max_rx_pending))
+        self.rx_stall_timeout = max(0.05, float(rx_stall_timeout))
+        self.send_timeout = max(0.05, float(send_timeout))
+        self.close_timeout = max(0.05, float(close_timeout))
 
         self._running = False
         self._stop_event = asyncio.Event()
@@ -622,8 +654,10 @@ class SoulLinkBridge:
         self._partner_online = False
         self._bridge_heartbeat = 0
         self._synth_status_seq = 0
-        self._rx_pending: deque[bytes] = deque(maxlen=512)
+        self._rx_pending: deque[bytes] = deque()
         self._tx_lock = asyncio.Lock()
+        self._last_session_gen: Optional[int] = None
+        self._last_rom_heartbeat: Optional[int] = None
 
     @property
     def relay_connected(self) -> bool:
@@ -669,7 +703,19 @@ class SoulLinkBridge:
         except (OSError, RuntimeError):
             pass
 
-    def _queue_rx_frame(self, frame: bytes) -> None:
+    def _queue_rx_frame(self, frame: bytes, is_status: bool = False) -> None:
+        if is_status and self._rx_pending:
+            tail = self._rx_pending[-1]
+            # Coalesce only identical consecutive RELAY_STATUS payloads so edge
+            # transitions like partnerOnline 1 -> 0 -> 1 are always preserved.
+            if (
+                len(tail) == len(frame)
+                and len(tail) > SL_PKT_HEADER_SIZE
+                and tail[2] == int(SL_PKT_RELAY_STATUS)
+                and tail[SL_PKT_HEADER_SIZE:] == frame[SL_PKT_HEADER_SIZE:]
+            ):
+                self._rx_pending[-1] = frame
+                return
         self._rx_pending.append(frame)
 
     def _inject_relay_status(
@@ -694,7 +740,7 @@ class SoulLinkBridge:
             flags=0,
         )
         self._inspect_frame("RX", frame)
-        self._queue_rx_frame(frame)
+        self._queue_rx_frame(frame, is_status=True)
 
     def _flush_rx_to_mailbox(self, ring_size: int = SL_MAILBOX_RING_SIZE) -> int:
         """Write pending RX frames into `mailbox.rxBuf`, advancing `rxWriteIdx`."""
@@ -715,6 +761,54 @@ class SoulLinkBridge:
             written_count += 1
         return written_count
 
+    @staticmethod
+    def _heartbeat_regressed(prev_hb: int, curr_hb: int) -> bool:
+        """Return True if romHeartbeat decreased (excluding u32 wrap-around)."""
+        if curr_hb >= prev_hb:
+            return False
+        return (prev_hb - curr_hb) < 0x80000000
+
+    def _detect_rom_reset(self, session_gen: int, rom_heartbeat: int) -> bool:
+        if (
+            session_gen != 0
+            and self._last_session_gen is not None
+            and session_gen != self._last_session_gen
+        ):
+            return True
+        if (
+            self._last_rom_heartbeat is not None
+            and self._heartbeat_regressed(self._last_rom_heartbeat, rom_heartbeat)
+        ):
+            return True
+        return False
+
+    def _handle_rom_reset(self, hdr: MailboxHeader) -> None:
+        logger.info(
+            "ROM reset detected (sessionGen %s -> %d, romHeartbeat %s -> %d); resetting mailbox indices",
+            self._last_session_gen,
+            hdr.session_gen,
+            self._last_rom_heartbeat,
+            hdr.rom_heartbeat,
+        )
+        self._rx_pending.clear()
+        self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
+        self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)
+        self._last_session_gen = hdr.session_gen
+        self._last_rom_heartbeat = hdr.rom_heartbeat
+        if self._relay_connected:
+            was_partner_online = self._partner_online
+            self._inject_relay_status(
+                connected_to_relay=1,
+                partner_online=0,
+                peer_count=1,
+            )
+            if was_partner_online:
+                self._inject_relay_status(
+                    connected_to_relay=1,
+                    partner_online=1,
+                    peer_count=2,
+                )
+
     async def _send_tcp_frame(self, frame: bytes) -> bool:
         async with self._tx_lock:
             writer = self._writer
@@ -722,9 +816,23 @@ class SoulLinkBridge:
                 return False
             try:
                 writer.write(frame)
-                await writer.drain()
+                await asyncio.wait_for(writer.drain(), timeout=self.send_timeout)
                 return True
-            except (ConnectionError, OSError):
+            except (asyncio.TimeoutError, ConnectionError, OSError) as exc:
+                logger.warning("Relay TCP send failed/timed out (%s); closing connection", exc)
+                self._relay_connected = False
+                self._partner_online = False
+                self._sync_bridge_flags()
+                transport = writer.transport
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+                if transport is not None:
+                    try:
+                        transport.abort()
+                    except Exception:
+                        pass
                 return False
 
     async def _drain_tx_from_mailbox(self, ring_size: int = SL_MAILBOX_RING_SIZE) -> int:
@@ -770,9 +878,36 @@ class SoulLinkBridge:
                 except ProtocolError:
                     pass
 
+            gen_before = self.backend.read_u32(SL_MB_OFF_SESSION_GEN)
+            hb_before = self.backend.read_u32(SL_MB_OFF_ROM_HEARTBEAT)
+
             sent = await self._send_tcp_frame(frame)
             if not sent:
                 # Do not advance txReadIdx so the frame is retried upon reconnect.
+                break
+
+            if not self.backend.is_attached:
+                break
+
+            gen_after = self.backend.read_u32(SL_MB_OFF_SESSION_GEN)
+            hb_after = self.backend.read_u32(SL_MB_OFF_ROM_HEARTBEAT)
+            tx_write_after = self.backend.read_u32(SL_MB_OFF_TX_WRITE_IDX)
+            if (
+                (gen_before != 0 and gen_after != gen_before)
+                or (gen_before == 0 and gen_after != 0)
+                or self._heartbeat_regressed(hb_before, hb_after)
+                or (tx_write_after == 0 and tx_write != 0)
+            ):
+                logger.info(
+                    "ROM reset occurred during TCP send (gen %d->%d, hb %d->%d, txWrite %d->%d); "
+                    "skipping stale txReadIdx commit",
+                    gen_before,
+                    gen_after,
+                    hb_before,
+                    hb_after,
+                    tx_write,
+                    tx_write_after,
+                )
                 break
 
             tx_read = advance_ring_idx(tx_read, frame_len, peer_idx=tx_write, ring_size=ring_size)
@@ -783,13 +918,25 @@ class SoulLinkBridge:
 
         return forwarded
 
-    def _on_attach(self) -> None:
+    def _on_attach(self) -> bool:
+        """Initialize mailbox header on attach. Returns True if a ROM reset was handled."""
+        hdr = self.backend.read_header()
+        if not hdr.is_valid():
+            raise ProtocolError("Mailbox header became invalid during attach initialization")
+        reset_handled = False
+        if self._detect_rom_reset(hdr.session_gen, hdr.rom_heartbeat):
+            self._handle_rom_reset(hdr)
+            reset_handled = True
+        else:
+            self._last_session_gen = hdr.session_gen
+            self._last_rom_heartbeat = hdr.rom_heartbeat
         if self.room is not None:
             self.backend.write_room_code(self.room)
         self._sync_bridge_flags()
         # Tick heartbeat immediately so ROM sees bridge presence right away.
         self._bridge_heartbeat = (self._bridge_heartbeat + 1) & 0xFFFFFFFF
         self.backend.write_u32(SL_MB_OFF_BRIDGE_HEARTBEAT, self._bridge_heartbeat)
+        return reset_handled
 
     async def _mailbox_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -799,18 +946,36 @@ class SoulLinkBridge:
                 except Exception as exc:
                     logger.debug("Backend attach failed: %s", exc)
                     attached = False
-                if attached:
-                    self._on_attach()
-                    if self._relay_connected:
-                        # Notify freshly attached ROM that relay is already up.
-                        self._inject_relay_status(
-                            connected_to_relay=1,
-                            partner_online=1 if self._partner_online else 0,
-                            peer_count=2 if self._partner_online else 1,
-                        )
-                else:
+                if not attached:
                     await asyncio.sleep(max(self.poll_interval, 0.05))
                     continue
+
+                try:
+                    reset_handled = self._on_attach()
+                except (OSError, RuntimeError, ProtocolError) as exc:
+                    logger.warning(
+                        "Post-attach initialization failed (%s); detaching to rescan",
+                        exc,
+                    )
+                    self.backend.detach()
+                    await asyncio.sleep(max(self.poll_interval, 0.05))
+                    continue
+
+                if self._relay_connected and not reset_handled:
+                    # Notify freshly attached ROM that relay is already up; send
+                    # (1, 0, 1) first so ROM always triggers a fresh HANDSHAKE.
+                    was_partner_online = self._partner_online
+                    self._inject_relay_status(
+                        connected_to_relay=1,
+                        partner_online=0,
+                        peer_count=1,
+                    )
+                    if was_partner_online:
+                        self._inject_relay_status(
+                            connected_to_relay=1,
+                            partner_online=1,
+                            peer_count=2,
+                        )
 
             try:
                 hdr = self.backend.read_header()
@@ -819,6 +984,12 @@ class SoulLinkBridge:
                     self.backend.detach()
                     await asyncio.sleep(0.1)
                     continue
+
+                if self._detect_rom_reset(hdr.session_gen, hdr.rom_heartbeat):
+                    self._handle_rom_reset(hdr)
+                else:
+                    self._last_session_gen = hdr.session_gen
+                    self._last_rom_heartbeat = hdr.rom_heartbeat
 
                 # Keep roomCode updated if configured and empty in mailbox.
                 if self.room is not None and not hdr.room_code:
@@ -843,6 +1014,7 @@ class SoulLinkBridge:
         while not self._stop_event.is_set():
             reader: Optional[asyncio.StreamReader] = None
             writer: Optional[asyncio.StreamWriter] = None
+            connected_this_attempt = False
             try:
                 logger.info("Connecting to relay %s:%d...", self.relay_host, self.relay_port)
                 reader, writer = await asyncio.wait_for(
@@ -852,12 +1024,38 @@ class SoulLinkBridge:
                 self._reader = reader
                 self._writer = writer
                 backoff = self.reconnect_base
+                connected_this_attempt = True
                 logger.info("Connected to relay %s:%d", self.relay_host, self.relay_port)
 
-                # Immediately tell ROM relay connection is established.
+                # Discard any stale frames from a prior TCP session and always
+                # enqueue RELAY_STATUS(1, 0, 1) so the ROM performs a fresh HANDSHAKE.
+                self._rx_pending.clear()
                 self._inject_relay_status(connected_to_relay=1, partner_online=0, peer_count=1)
 
-                while not self._stop_event.is_set():
+                while not self._stop_event.is_set() and self._relay_connected:
+                    # Apply natural TCP backpressure when ROM falls behind instead of
+                    # silently evicting queued partner frames.
+                    if len(self._rx_pending) >= self.max_rx_pending:
+                        stall_deadline = asyncio.get_running_loop().time() + self.rx_stall_timeout
+                        stalled = False
+                        while (
+                            len(self._rx_pending) >= self.max_rx_pending
+                            and not self._stop_event.is_set()
+                            and self._relay_connected
+                        ):
+                            if asyncio.get_running_loop().time() >= stall_deadline:
+                                logger.warning(
+                                    "RX queue remained full (%d frames) for %.1fs; "
+                                    "disconnecting relay for clean FULL_SNAPSHOT resync",
+                                    len(self._rx_pending),
+                                    self.rx_stall_timeout,
+                                )
+                                stalled = True
+                                break
+                            await asyncio.sleep(0.02)
+                        if stalled or self._stop_event.is_set() or not self._relay_connected:
+                            break
+
                     result = await read_framed_packet(reader)
                     if result is None:
                         logger.info("Relay closed TCP connection")
@@ -880,15 +1078,23 @@ class SoulLinkBridge:
             except (ConnectionError, OSError, asyncio.TimeoutError, ProtocolError) as exc:
                 logger.warning("Relay connection error: %s", exc)
             finally:
-                was_connected = self._relay_connected
+                was_connected = connected_this_attempt or self._relay_connected
                 self._reader = None
                 self._writer = None
                 if writer is not None:
                     try:
                         writer.close()
-                        await writer.wait_closed()
+                        await asyncio.wait_for(writer.wait_closed(), timeout=self.close_timeout)
+                    except asyncio.TimeoutError:
+                        transport = writer.transport
+                        if transport is not None:
+                            try:
+                                transport.abort()
+                            except Exception:
+                                pass
                     except Exception:
                         pass
+                self._rx_pending.clear()
                 if was_connected:
                     self._inject_relay_status(connected_to_relay=0, partner_online=0, peer_count=0)
                 else:
@@ -969,7 +1175,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--room",
         default=None,
-        help="Room code written to mailbox.roomCode on attach (max 16 ASCII chars)",
+        help=f"Room code written to mailbox.roomCode on attach (max {SL_ROOM_CODE_MAX_CHARS} ASCII chars)",
     )
     parser.add_argument(
         "--backend",
@@ -1016,7 +1222,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Enable debug logging",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.room is not None:
+        try:
+            args.room = validate_room_code(args.room)
+        except ValueError as exc:
+            parser.error(f"Invalid --room: {exc}")
+    return args
 
 
 async def _run_cli(args: argparse.Namespace) -> None:

@@ -11,7 +11,8 @@
 #define SOULLINK_PKT_MAGIC          0x534Cu // bytes 0x4C, 0x53
 #define SOULLINK_PROTO_VERSION      1u
 #define SOULLINK_MAX_PAYLOAD        512u
-#define SOULLINK_ROOM_CODE_LEN      16u
+#define SOULLINK_ROOM_CODE_LEN       16u
+#define SOULLINK_ROOM_CODE_MAX_CHARS 15u
 #define SOULLINK_MAX_TRACKED_MONS   128u
 #define SOULLINK_OUTBOX_CAPACITY    32u
 #define SOULLINK_SNAPSHOT_CHUNK_MAX 12u
@@ -172,6 +173,7 @@ BOOL SoulLink_FlushSave(SaveData *saveData);
 void SoulLink_FrameUpdate(SaveData *saveData);
 
 void SoulLink_OnMonCaught(SaveData *saveData, Pokemon *mon, BOOL sentToBox);
+void SoulLink_OnBattleMonFainted(SaveData *saveData, Pokemon *battleMon);
 void SoulLink_OnMonReleased(SaveData *saveData, BoxPokemon *boxMon);
 void SoulLink_OnMonMovedPC(SaveData *saveData, BoxPokemon *boxMon, BOOL toParty, u8 boxIdx, u8 slotIdx);
 

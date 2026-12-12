@@ -45,6 +45,7 @@ local OFF_TX_READ_IDX      = 0x0030
 local OFF_RX_WRITE_IDX     = 0x0034
 local OFF_RX_READ_IDX      = 0x0038
 local OFF_LOCAL_REVISION   = 0x003C
+local OFF_SESSION_GEN      = 0x0054
 local OFF_HEADER_END       = 0x0060
 
 local ARM9_RAM_START     = 0x02000000
@@ -149,6 +150,15 @@ end
 -- Utilitarios Little-Endian & Arquivo Compartilhado
 -- ---------------------------------------------------------------------------
 
+local function unpack_u16_le(s, pos)
+    pos = pos or 1
+    local b1, b2 = string.byte(s, pos, pos + 1)
+    if not b2 then
+        return 0
+    end
+    return b1 + b2 * 256
+end
+
 local function unpack_u32_le(s, pos)
     pos = pos or 1
     local b1, b2, b3, b4 = string.byte(s, pos, pos + 3)
@@ -195,6 +205,37 @@ end
 local function file_write(f, offset, data)
     f:seek("set", offset)
     f:write(data)
+end
+
+local function is_valid_file_mailbox(f)
+    local hdr = file_read(f, OFF_MAGIC0, 12)
+    if #hdr < 12 then
+        return false
+    end
+    return unpack_u32_le(hdr, 1) == SL_MAGIC0
+        and unpack_u32_le(hdr, 5) == SL_MAGIC1
+        and unpack_u16_le(hdr, 9) == SL_VERSION
+        and unpack_u16_le(hdr, 11) == SL_RING_SIZE
+end
+
+-- Inicializa apenas campos de propriedade do Bridge (somente em arquivo novo/invalido).
+local function init_bridge_fields_in_file(f)
+    file_write(f, OFF_BRIDGE_HEARTBEAT, string.rep("\0", 8))  -- bridgeHeartbeat + bridgeFlags
+    file_write(f, OFF_ROOM_CODE, string.rep("\0", 16))        -- roomCode[16]
+    file_write(f, OFF_TX_READ_IDX, string.rep("\0", 8))       -- txReadIdx + rxWriteIdx
+end
+
+-- Sincroniza exclusivamente campos de propriedade da ROM (inclui sessionGen em 0x0054).
+local function sync_rom_fields_to_file(f, mailbox_addr, rom_tx_write)
+    file_write(f, OFF_MAGIC0, mem_read_bytes(mailbox_addr + OFF_MAGIC0, 16))
+    file_write(f, OFF_ROM_FLAGS, mem_read_bytes(mailbox_addr + OFF_ROM_FLAGS, 4))
+    file_write(f, OFF_TX_WRITE_IDX, pack_u32_le(rom_tx_write))
+    file_write(f, OFF_RX_READ_IDX, mem_read_bytes(mailbox_addr + OFF_RX_READ_IDX, 4))
+    file_write(
+        f,
+        OFF_LOCAL_REVISION,
+        mem_read_bytes(mailbox_addr + OFF_LOCAL_REVISION, OFF_HEADER_END - OFF_LOCAL_REVISION)
+    )
 end
 
 -- ---------------------------------------------------------------------------
@@ -285,6 +326,10 @@ local mb_file = open_or_create_mailbox_file(MAILBOX_PATH)
 local mailbox_addr = nil
 local last_tx_write = 0
 local last_rx_write = 0
+local last_session_gen = 0
+local last_rom_hb = 0
+local waiting_for_bridge_reset = false
+local reset_file_bridge_hb = 0
 local frame_counter = 0
 
 log_msg("Iniciado (" .. (IS_BIZHAWK and "BizHawk" or "DeSmuME") .. ") -> " .. MAILBOX_PATH)
@@ -298,14 +343,65 @@ while true do
             mailbox_addr = scan_for_mailbox()
             if mailbox_addr ~= nil then
                 log_msg(string.format("Mailbox encontrada em 0x%08X!", mailbox_addr))
-                -- Sincroniza estado inicial da ROM para o arquivo compartilhado
-                local full_hdr = mem_read_bytes(mailbox_addr, OFF_HEADER_END)
-                file_write(mb_file, 0, full_hdr)
-                local tx_all = mem_read_bytes(mailbox_addr + SL_TX_OFFSET, SL_RING_SIZE)
-                file_write(mb_file, SL_TX_OFFSET, tx_all)
-                last_tx_write = mem_read_u32(mailbox_addr + OFF_TX_WRITE_IDX)
-                last_rx_write = mem_read_u32(mailbox_addr + OFF_RX_WRITE_IDX)
-                mb_file:flush()
+                local file_was_valid = is_valid_file_mailbox(mb_file)
+                local rom_tx_write = mem_read_u32(mailbox_addr + OFF_TX_WRITE_IDX)
+                local rom_rx_write = mem_read_u32(mailbox_addr + OFF_RX_WRITE_IDX)
+                local rom_session_gen = mem_read_u32(mailbox_addr + OFF_SESSION_GEN)
+                local rom_hb = mem_read_u32(mailbox_addr + OFF_ROM_HEARTBEAT)
+
+                if not file_was_valid then
+                    -- Arquivo novo/invalido: inicializa campos do Bridge com zero
+                    -- e publica os campos da ROM + txBuf.
+                    init_bridge_fields_in_file(mb_file)
+                    local tx_all = mem_read_bytes(mailbox_addr + SL_TX_OFFSET, SL_RING_SIZE)
+                    file_write(mb_file, SL_TX_OFFSET, tx_all)
+                    sync_rom_fields_to_file(mb_file, mailbox_addr, rom_tx_write)
+                    mb_file:flush()
+                    last_tx_write = rom_tx_write
+                    last_rx_write = 0
+                    waiting_for_bridge_reset = false
+                else
+                    -- Arquivo ja inicializado (ex.: bridge Python rodando e ROM deu soft-reset):
+                    -- NUNCA sobrescreve campos de propriedade do Bridge (bridgeHeartbeat,
+                    -- bridgeFlags, roomCode, txReadIdx, rxWriteIdx).
+                    local file_session_gen = unpack_u32_le(file_read(mb_file, OFF_SESSION_GEN, 4))
+                    local file_rom_hb = unpack_u32_le(file_read(mb_file, OFF_ROM_HEARTBEAT, 4))
+                    local file_bridge_hb = unpack_u32_le(file_read(mb_file, OFF_BRIDGE_HEARTBEAT, 4))
+                    local file_tx_read = unpack_u32_le(file_read(mb_file, OFF_TX_READ_IDX, 4))
+                    local file_rx_write = unpack_u32_le(file_read(mb_file, OFF_RX_WRITE_IDX, 4))
+
+                    local tx_all = mem_read_bytes(mailbox_addr + SL_TX_OFFSET, SL_RING_SIZE)
+                    file_write(mb_file, SL_TX_OFFSET, tx_all)
+                    sync_rom_fields_to_file(mb_file, mailbox_addr, rom_tx_write)
+                    mb_file:flush()
+
+                    local session_changed = (
+                        rom_session_gen ~= 0
+                        and file_session_gen ~= 0
+                        and rom_session_gen ~= file_session_gen
+                    )
+                    local hb_regressed = (
+                        rom_hb < file_rom_hb
+                        and (file_rom_hb - rom_hb) < 0x80000000
+                    )
+                    local rom_reset = session_changed
+                        or hb_regressed
+                        or (rom_rx_write == 0 and file_rx_write ~= 0)
+
+                    if rom_reset and (file_tx_read ~= 0 or file_rx_write ~= 0) then
+                        waiting_for_bridge_reset = true
+                        reset_file_bridge_hb = file_bridge_hb
+                        last_rx_write = 0
+                        log_msg("Reset da ROM detectado; aguardando bridge Python resetar os indices...")
+                    else
+                        waiting_for_bridge_reset = false
+                        last_rx_write = rom_rx_write
+                    end
+                    last_tx_write = rom_tx_write
+                end
+
+                last_session_gen = rom_session_gen
+                last_rom_hb = rom_hb
             end
         end
     else
@@ -313,23 +409,52 @@ while true do
             log_msg("Assinatura da mailbox perdida (reset da ROM?); voltando para scan...")
             mailbox_addr = nil
         else
+            local rom_session_gen = mem_read_u32(mailbox_addr + OFF_SESSION_GEN)
+            local rom_hb = mem_read_u32(mailbox_addr + OFF_ROM_HEARTBEAT)
+            local session_changed = (
+                rom_session_gen ~= 0
+                and last_session_gen ~= 0
+                and rom_session_gen ~= last_session_gen
+            )
+            local hb_regressed = (
+                rom_hb < last_rom_hb
+                and (last_rom_hb - rom_hb) < 0x80000000
+            )
+
             -- 1) ROM -> Arquivo (apenas campos de propriedade da ROM)
-            local rom_tx_write = mem_read_u32(mailbox_addr + OFF_TX_WRITE_IDX)
-            if rom_tx_write ~= last_tx_write then
-                copy_tx_rom_to_file(mb_file, mailbox_addr, last_tx_write, rom_tx_write)
+            if session_changed or hb_regressed then
+                log_msg(string.format(
+                    "Reset da ROM detectado (sessionGen %u -> %u); coordenando com bridge...",
+                    last_session_gen,
+                    rom_session_gen
+                ))
+                local tx_all = mem_read_bytes(mailbox_addr + SL_TX_OFFSET, SL_RING_SIZE)
+                file_write(mb_file, SL_TX_OFFSET, tx_all)
+                local rom_tx_write = mem_read_u32(mailbox_addr + OFF_TX_WRITE_IDX)
+                sync_rom_fields_to_file(mb_file, mailbox_addr, rom_tx_write)
+                mb_file:flush()
                 last_tx_write = rom_tx_write
+                local file_tx_read = unpack_u32_le(file_read(mb_file, OFF_TX_READ_IDX, 4))
+                local file_rx_write = unpack_u32_le(file_read(mb_file, OFF_RX_WRITE_IDX, 4))
+                if file_tx_read ~= 0 or file_rx_write ~= 0 then
+                    waiting_for_bridge_reset = true
+                    reset_file_bridge_hb = unpack_u32_le(file_read(mb_file, OFF_BRIDGE_HEARTBEAT, 4))
+                else
+                    waiting_for_bridge_reset = false
+                end
+                last_rx_write = 0
+            else
+                local rom_tx_write = mem_read_u32(mailbox_addr + OFF_TX_WRITE_IDX)
+                if rom_tx_write ~= last_tx_write then
+                    copy_tx_rom_to_file(mb_file, mailbox_addr, last_tx_write, rom_tx_write)
+                    last_tx_write = rom_tx_write
+                end
+                sync_rom_fields_to_file(mb_file, mailbox_addr, rom_tx_write)
+                mb_file:flush()
             end
 
-            file_write(mb_file, OFF_MAGIC0, mem_read_bytes(mailbox_addr + OFF_MAGIC0, 16))
-            file_write(mb_file, OFF_ROM_FLAGS, mem_read_bytes(mailbox_addr + OFF_ROM_FLAGS, 4))
-            file_write(mb_file, OFF_TX_WRITE_IDX, pack_u32_le(rom_tx_write))
-            file_write(mb_file, OFF_RX_READ_IDX, mem_read_bytes(mailbox_addr + OFF_RX_READ_IDX, 4))
-            file_write(
-                mb_file,
-                OFF_LOCAL_REVISION,
-                mem_read_bytes(mailbox_addr + OFF_LOCAL_REVISION, OFF_HEADER_END - OFF_LOCAL_REVISION)
-            )
-            mb_file:flush()
+            last_session_gen = rom_session_gen
+            last_rom_hb = rom_hb
 
             -- 2) Arquivo -> ROM (apenas campos de propriedade do Bridge)
             local bridge_hb_and_flags = file_read(mb_file, OFF_BRIDGE_HEARTBEAT, 8)
@@ -343,13 +468,29 @@ while true do
             end
 
             local file_tx_read = unpack_u32_le(file_read(mb_file, OFF_TX_READ_IDX, 4))
-            mem_write_u32(mailbox_addr + OFF_TX_READ_IDX, file_tx_read)
-
             local file_rx_write = unpack_u32_le(file_read(mb_file, OFF_RX_WRITE_IDX, 4))
-            if file_rx_write ~= last_rx_write then
-                copy_rx_file_to_rom(mb_file, mailbox_addr, last_rx_write, file_rx_write)
-                last_rx_write = file_rx_write
-                mem_write_u32(mailbox_addr + OFF_RX_WRITE_IDX, file_rx_write)
+
+            if waiting_for_bridge_reset then
+                local file_bridge_hb = (#bridge_hb_and_flags >= 4)
+                    and unpack_u32_le(bridge_hb_and_flags, 1)
+                    or 0
+                local hb_delta = (file_bridge_hb - reset_file_bridge_hb) % 4294967296
+                local bridge_acked = (file_tx_read == 0 and file_rx_write == 0)
+                    or (hb_delta >= 2 and hb_delta < 0x80000000)
+                    or (file_bridge_hb ~= 0 and file_bridge_hb < reset_file_bridge_hb)
+                if bridge_acked then
+                    waiting_for_bridge_reset = false
+                    last_rx_write = 0
+                end
+            end
+
+            if not waiting_for_bridge_reset then
+                mem_write_u32(mailbox_addr + OFF_TX_READ_IDX, file_tx_read)
+                if file_rx_write ~= last_rx_write then
+                    copy_rx_file_to_rom(mb_file, mailbox_addr, last_rx_write, file_rx_write)
+                    last_rx_write = file_rx_write
+                    mem_write_u32(mailbox_addr + OFF_RX_WRITE_IDX, file_rx_write)
+                end
             end
         end
     end

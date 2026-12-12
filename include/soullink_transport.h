@@ -48,7 +48,8 @@ typedef struct SoulLinkMailbox {
     /* 0x004C */ u16 localMonCount;
     /* 0x004E */ u16 partnerMonCount;
     /* 0x0050 */ u32 partnerStatePtr;
-    /* 0x0054 */ u32 reserved[3];
+    /* 0x0054 */ u32 sessionGen;
+    /* 0x0058 */ u32 reserved[2];
     /* 0x0060 */ u8  txBuf[SOULLINK_RING_SIZE];
     /* 0x1060 */ u8  rxBuf[SOULLINK_RING_SIZE];
 } SoulLinkMailbox; // 0x2060 (8288) bytes

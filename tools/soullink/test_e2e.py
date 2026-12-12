@@ -16,13 +16,16 @@ import json
 import mmap
 import os
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 import tempfile
 import unittest
 from typing import Callable, Optional
+from unittest import mock
 
 try:
-    from .bridge import MmapFileBackend, ProcMemBackend, SoulLinkBridge
+    from .bridge import MmapFileBackend, ProcMemBackend, SoulLinkBridge, parse_args as parse_bridge_args
     from .protocol import (
         AckPayload,
         FullSnapshotPayload,
@@ -80,6 +83,7 @@ try:
         SL_MB_OFF_ROOM_CODE,
         SL_MB_OFF_RX_READ_IDX,
         SL_MB_OFF_RX_WRITE_IDX,
+        SL_MB_OFF_SESSION_GEN,
         SL_MB_OFF_TX_READ_IDX,
         SL_MB_OFF_TX_WRITE_IDX,
         SL_MB_OFF_VERSION,
@@ -106,6 +110,7 @@ try:
         SL_RELAY_STATUS_SIZE,
         SL_ROM_FLAG_SAVE_LOADED,
         SL_ROM_FLAG_TRACKING_ACTIVE,
+        SL_ROOM_CODE_MAX_CHARS,
         SL_SNAPSHOT_FLAG_IS_LAST_CHUNK,
         SL_SNAPSHOT_MAX_COUNT,
         SoulLinkMonRecord,
@@ -121,10 +126,11 @@ try:
         ring_used,
         ring_write_slices,
         unpack_packet,
+        validate_room_code,
     )
-    from .relay_server import SoulLinkRelayServer
+    from .relay_server import SoulLinkRelayServer, read_framed_packet
 except ImportError:
-    from bridge import MmapFileBackend, ProcMemBackend, SoulLinkBridge  # type: ignore[no-redef]
+    from bridge import MmapFileBackend, ProcMemBackend, SoulLinkBridge, parse_args as parse_bridge_args  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
         AckPayload,
         FullSnapshotPayload,
@@ -182,6 +188,7 @@ except ImportError:
         SL_MB_OFF_ROOM_CODE,
         SL_MB_OFF_RX_READ_IDX,
         SL_MB_OFF_RX_WRITE_IDX,
+        SL_MB_OFF_SESSION_GEN,
         SL_MB_OFF_TX_READ_IDX,
         SL_MB_OFF_TX_WRITE_IDX,
         SL_MB_OFF_VERSION,
@@ -208,6 +215,7 @@ except ImportError:
         SL_RELAY_STATUS_SIZE,
         SL_ROM_FLAG_SAVE_LOADED,
         SL_ROM_FLAG_TRACKING_ACTIVE,
+        SL_ROOM_CODE_MAX_CHARS,
         SL_SNAPSHOT_FLAG_IS_LAST_CHUNK,
         SL_SNAPSHOT_MAX_COUNT,
         SoulLinkMonRecord,
@@ -223,8 +231,9 @@ except ImportError:
         ring_used,
         ring_write_slices,
         unpack_packet,
+        validate_room_code,
     )
-    from relay_server import SoulLinkRelayServer  # type: ignore[no-redef]
+    from relay_server import SoulLinkRelayServer, read_framed_packet  # type: ignore[no-redef]
 
 
 # ---------------------------------------------------------------------------
@@ -279,9 +288,12 @@ class SimulatedRomInstance:
         self.received_packets: list[tuple[SoulLinkPacketHeader, object]] = []
         self._tx_seq: int = 0
         self._rom_heartbeat: int = 0
+        self.session_gen: int = 1
         self._handshaked_this_link: bool = False
         self._sent_handshake_to_partner: bool = False
         self._tick_counter: int = 0
+        self.handshakes_sent: int = 0
+        self.full_snapshots_sent: int = 0
 
         if load_existing_save and self.save_path.exists():
             self.load_save()
@@ -315,9 +327,33 @@ class SimulatedRomInstance:
             local_mon_count=len(self.local_roster),
             partner_mon_count=len(self.partner_roster),
             partner_state_ptr=0x02200000,
+            session_gen=self.session_gen,
         )
         self._mm[:SL_MAILBOX_TOTAL_SIZE] = b"\x00" * SL_MAILBOX_TOTAL_SIZE
         self._mm[:SL_MAILBOX_HEADER_SIZE] = hdr.pack()
+
+    def soft_reset(self, preserve_bridge_fields: bool = False) -> None:
+        """Simulate a ROM soft-reset bumping `sessionGen` and zeroing ROM rings."""
+        self.session_gen = (self.session_gen + 1) & 0xFFFFFFFF or 1
+        self._rom_heartbeat = 1
+        self._tx_seq = 0
+        self.relay_connected = False
+        self.partner_online = False
+        self.peer_count = 0
+        self._handshaked_this_link = False
+        self._sent_handshake_to_partner = False
+        if preserve_bridge_fields:
+            # Mirror Lua adapter behavior: preserve Bridge-owned fields in file,
+            # reset ONLY ROM-owned fields + txBuf.
+            self._mm[SL_MAILBOX_TX_OFFSET : SL_MAILBOX_TX_OFFSET + SL_MAILBOX_RING_SIZE] = (
+                b"\x00" * SL_MAILBOX_RING_SIZE
+            )
+            self._write_u32(SL_MB_OFF_ROM_HEARTBEAT, self._rom_heartbeat)
+            self._write_u32(SL_MB_OFF_TX_WRITE_IDX, 0)
+            self._write_u32(SL_MB_OFF_RX_READ_IDX, 0)
+            self._write_u32(SL_MB_OFF_SESSION_GEN, self.session_gen)
+        else:
+            self._init_mailbox()
 
     def close(self) -> None:
         if self._mm is not None:
@@ -453,6 +489,7 @@ class SimulatedRomInstance:
     # --- High-level SoulLink Protocol Actions ---
 
     def _send_handshake(self) -> None:
+        self.handshakes_sent += 1
         hs = HandshakePayload(
             proto_version=SL_PROTO_VERSION,
             trainer_name=self.trainer_name_words,
@@ -474,6 +511,7 @@ class SimulatedRomInstance:
         self._send_packet(payload, SL_PKT_PARTY_UPDATE)
 
     def _send_full_snapshot(self) -> None:
+        self.full_snapshots_sent += 1
         all_mons = list(self.local_roster.values())
         total = len(all_mons)
         if total == 0:
@@ -623,15 +661,27 @@ class SimulatedRomInstance:
                 self._sent_handshake_to_partner = False
                 return
 
-            if not self._handshaked_this_link:
+            if not self.partner_online:
+                # Mirror ROM SoulLink_HandleRelayStatus: always send HANDSHAKE
+                # on RELAY_STATUS(connected=1, partnerOnline=0) so a ROM paused
+                # across a disconnect/reconnect still rejoins the room.
                 self._handshaked_this_link = True
+                self._sent_handshake_to_partner = False
                 self._send_handshake()
-            elif self.partner_online and not was_online:
-                # Partner just joined/reconnected -> send fresh handshake with latest state
+            elif not self._handshaked_this_link:
+                self._handshaked_this_link = True
                 self._sent_handshake_to_partner = True
                 self._send_handshake()
-            elif not self.partner_online:
-                self._sent_handshake_to_partner = False
+                if len(self.local_roster) > 0:
+                    self._send_full_snapshot()
+                    self._send_party_update()
+            elif not was_online:
+                # Partner just joined/reconnected (0 -> 1 edge) -> fresh handshake + full sync
+                self._sent_handshake_to_partner = True
+                self._send_handshake()
+                if len(self.local_roster) > 0:
+                    self._send_full_snapshot()
+                    self._send_party_update()
 
         elif isinstance(payload, HandshakePayload):
             self.partner_trainer_id = payload.trainer_id
@@ -929,7 +979,8 @@ class TestProtocolAndMailbox(unittest.TestCase):
             local_mon_count=6,
             partner_mon_count=5,
             partner_state_ptr=0x021A0000,
-            reserved=(1, 2, 3),
+            session_gen=0x00000007,
+            reserved=(2, 3),
         )
         raw = mb.pack()
         self.assertEqual(len(raw), 0x0060)
@@ -954,11 +1005,53 @@ class TestProtocolAndMailbox(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<H", raw, SL_MB_OFF_LOCAL_MON_COUNT)[0], 6)
         self.assertEqual(struct.unpack_from("<H", raw, SL_MB_OFF_PARTNER_MON_COUNT)[0], 5)
         self.assertEqual(struct.unpack_from("<I", raw, SL_MB_OFF_PARTNER_STATE_PTR)[0], 0x021A0000)
-        self.assertEqual(struct.unpack_from("<3I", raw, SL_MB_OFF_RESERVED), (1, 2, 3))
+        self.assertEqual(SL_MB_OFF_SESSION_GEN, 0x0054)
+        self.assertEqual(SL_MB_OFF_RESERVED, 0x0058)
+        self.assertEqual(struct.unpack_from("<I", raw, SL_MB_OFF_SESSION_GEN)[0], 7)
+        self.assertEqual(struct.unpack_from("<2I", raw, SL_MB_OFF_RESERVED), (2, 3))
 
         decoded = MailboxHeader.unpack(raw)
         self.assertEqual(decoded, mb)
         self.assertTrue(decoded.is_valid())
+
+    def test_room_code_max_15_chars_validation(self) -> None:
+        """Thread #16: room codes longer than 15 ASCII chars (or non-ASCII) are rejected."""
+        self.assertEqual(SL_ROOM_CODE_MAX_CHARS, 15)
+        room15 = "a" * 15
+        encoded = encode_room_code(room15)
+        self.assertEqual(len(encoded), 16)
+        self.assertEqual(encoded[:15], b"a" * 15)
+        self.assertEqual(encoded[15], 0)
+        self.assertEqual(validate_room_code(f"  {room15}  "), room15)
+
+        room16 = "a" * 16
+        with self.assertRaises(ProtocolError):
+            encode_room_code(room16)
+        with self.assertRaises(ValueError):
+            validate_room_code(room16)
+        with self.assertRaises(ProtocolError):
+            HandshakePayload(room_code=room16).pack()
+        with self.assertRaises(ProtocolError):
+            encode_room_code("sala-é")
+        with self.assertRaises(ProtocolError):
+            encode_room_code("bad\x00room")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mb_path = Path(tmpdir) / "mb.bin"
+            with self.assertRaises(ProtocolError):
+                SoulLinkBridge(
+                    backend=MmapFileBackend(mb_path),
+                    relay_host="127.0.0.1",
+                    relay_port=43383,
+                    room=room16,
+                )
+
+        # CLI parse_args must also reject 16-char --room
+        with self.assertRaises(SystemExit) as ctx:
+            parse_bridge_args(["--room", room16])
+        self.assertEqual(ctx.exception.code, 2)
+        parsed_ok = parse_bridge_args(["--room", room15])
+        self.assertEqual(parsed_ok.room, room15)
 
     def test_ring_buffer_wraparound_helpers(self) -> None:
         buf = bytearray(4096)
@@ -1430,6 +1523,948 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                     await w.wait_closed()
                 except Exception:
                     pass
+
+    async def test_unwritable_state_file_does_not_drop_frames_or_break_loops(self) -> None:
+        """Thread #10: --state-file I/O errors never drop frames or terminate bridge loops."""
+        # Create a regular file where the state-file's parent directory would be -> mkdir raises OSError
+        blocker = self.tmp / "not_a_dir"
+        blocker.write_text("blocker", encoding="utf-8")
+        state_file = blocker / "mirror.json"
+
+        rom_a, rom_b, bridge_a, bridge_b = self._make_pair(
+            room="state-io",
+            state_file_a=state_file,
+        )
+        try:
+            await bridge_a.start()
+            await bridge_b.start()
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: rom_a.partner_online and rom_b.partner_online,
+            )
+
+            # Catch while state_file is unwritable -> frame still delivered and ACKed
+            pid1 = 0x71000001
+            rom_a.catch_mon(
+                SoulLinkMonRecord(
+                    personality=pid1,
+                    ot_id=rom_a.trainer_id,
+                    species=16,
+                    met_location=29,
+                    hp=16,
+                    max_hp=16,
+                    level=3,
+                )
+            )
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: pid1 in rom_b.partner_roster and len(rom_a.outbox) == 0,
+            )
+            # Both bridge tasks must still be running and attached
+            self.assertTrue(bridge_a.backend.is_attached)
+            self.assertTrue(all(not t.done() for t in bridge_a._tasks))
+
+            # Now make the path writable; subsequent writes must succeed normally
+            blocker.unlink()
+            pid2 = 0x71000002
+            rom_a.catch_mon(
+                SoulLinkMonRecord(
+                    personality=pid2,
+                    ot_id=rom_a.trainer_id,
+                    species=161,
+                    met_location=30,
+                    hp=18,
+                    max_hp=18,
+                    level=4,
+                )
+            )
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: pid2 in rom_b.partner_roster and state_file.exists(),
+            )
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertIn(f"0x{pid2:08X}", saved["local"]["roster"])
+        finally:
+            await bridge_a.stop()
+            await bridge_b.stop()
+            rom_a.close()
+            rom_b.close()
+
+    async def test_rx_pending_backpressure_without_eviction_and_stall_resync(self) -> None:
+        """Thread #11: _rx_pending applies backpressure without silent eviction; prolonged stall triggers clean resync."""
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "bp_mb_a.bin",
+            save_path=self.tmp / "bp_save_a.json",
+            trainer_id=0x11110001,
+            trainer_name="GOLD",
+            room_code="bp-room",
+        )
+        rom_b = SimulatedRomInstance(
+            mailbox_path=self.tmp / "bp_mb_b.bin",
+            save_path=self.tmp / "bp_save_b.json",
+            trainer_id=0x22220002,
+            trainer_name="SILVER",
+            room_code="bp-room",
+        )
+        bridge_a = SoulLinkBridge(
+            backend=MmapFileBackend(self.tmp / "bp_mb_a.bin"),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="bp-room",
+            poll_interval=0.005,
+        )
+        # Small max_rx_pending so we deterministically exercise backpressure
+        bridge_b = SoulLinkBridge(
+            backend=MmapFileBackend(self.tmp / "bp_mb_b.bin"),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="bp-room",
+            poll_interval=0.005,
+            max_rx_pending=3,
+            rx_stall_timeout=5.0,
+        )
+        try:
+            await bridge_a.start()
+            await bridge_b.start()
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: rom_a.partner_online and rom_b.partner_online,
+            )
+
+            # Part A: Pause ROM B while ROM A sends > 4096B + > max_rx_pending frames
+            # Each catch emits MON_EVENT (48B) + PARTY_UPDATE (208B) = 256B.
+            # 22 catches = 5632B > 4096B rxBuf + 3 pending frames!
+            pids: list[int] = []
+            for i in range(22):
+                pid = 0x66000000 + i
+                pids.append(pid)
+                rom_a.catch_mon(
+                    SoulLinkMonRecord(
+                        personality=pid,
+                        ot_id=rom_a.trainer_id,
+                        species=10 + i,
+                        met_location=29,
+                        hp=20,
+                        max_hp=20,
+                        level=5,
+                    )
+                )
+                # Tick ONLY ROM A (keep ROM B paused so rxBuf + _rx_pending fill up)
+                rom_a.tick()
+                await asyncio.sleep(0.01)
+
+            # Wait briefly for bridge_b's _rx_pending to saturate at max_rx_pending (3)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 2.0
+            while len(bridge_b._rx_pending) < 3 and loop.time() < deadline:
+                rom_a.tick()
+                await asyncio.sleep(0.01)
+            self.assertEqual(len(bridge_b._rx_pending), 3)
+            self.assertIsNone(bridge_b._rx_pending.maxlen)
+
+            # Unpause ROM B -> ALL 22 mons must arrive intact with zero silent eviction!
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: all(pid in rom_b.partner_roster for pid in pids) and len(rom_a.outbox) == 0,
+                timeout=6.0,
+            )
+
+            # Part B: Prolonged stall beyond rx_stall_timeout disconnects and triggers clean resync
+            bridge_b.rx_stall_timeout = 0.15
+            bridge_b.reconnect_base = 0.05
+            snapshots_before = rom_a.full_snapshots_sent
+
+            extra_pids: list[int] = []
+            for i in range(22, 44):
+                pid = 0x66000000 + i
+                extra_pids.append(pid)
+                rom_a.catch_mon(
+                    SoulLinkMonRecord(
+                        personality=pid,
+                        ot_id=rom_a.trainer_id,
+                        species=10 + i,
+                        met_location=30,
+                        hp=20,
+                        max_hp=20,
+                        level=6,
+                    )
+                )
+                rom_a.tick()
+                await asyncio.sleep(0.015)
+
+            # Wait until stall timeout disconnects bridge_b (partner_online drops on rom_a)
+            await tick_until(
+                [rom_a],
+                lambda: not rom_a.partner_online,
+                timeout=3.0,
+            )
+
+            # Unpause ROM B -> bridge_b reconnects and receives clean FULL_SNAPSHOT resync
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: (
+                    rom_a.partner_online
+                    and rom_b.partner_online
+                    and rom_a.full_snapshots_sent > snapshots_before
+                    and all(pid in rom_b.partner_roster for pid in extra_pids)
+                ),
+                timeout=6.0,
+            )
+        finally:
+            await bridge_a.stop()
+            await bridge_b.stop()
+            rom_a.close()
+            rom_b.close()
+
+    async def test_stalled_tcp_send_timeout_aborts_and_retries_tx(self) -> None:
+        """Thread #12: stalled writer.drain() times out, aborts transport, leaves TX unread, and bounds wait_closed()."""
+        class _FakeTransport:
+            def __init__(self) -> None:
+                self.aborted = False
+
+            def abort(self) -> None:
+                self.aborted = True
+
+        class _StalledWriter:
+            def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+                self.transport = _FakeTransport()
+                self.closed = False
+                self.written = bytearray()
+                self._hang_drain: asyncio.Future[None] = loop.create_future()
+                self._hang_close: asyncio.Future[None] = loop.create_future()
+
+            def is_closing(self) -> bool:
+                return self.closed
+
+            def write(self, data: bytes) -> None:
+                self.written.extend(data)
+
+            async def drain(self) -> None:
+                await self._hang_drain
+
+            def close(self) -> None:
+                self.closed = True
+
+            async def wait_closed(self) -> None:
+                await self._hang_close
+
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "stall_tx_a.bin",
+            save_path=self.tmp / "stall_tx_save_a.json",
+            trainer_id=0x33330001,
+            trainer_name="GOLD",
+            room_code="stall-tx",
+        )
+        backend_a = MmapFileBackend(self.tmp / "stall_tx_a.bin")
+        bridge_a = SoulLinkBridge(
+            backend=backend_a,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="stall-tx",
+            poll_interval=0.005,
+            send_timeout=0.12,
+            close_timeout=0.12,
+        )
+        try:
+            self.assertTrue(backend_a.attach())
+            bridge_a._on_attach()
+
+            loop = asyncio.get_running_loop()
+            stalled_writer = _StalledWriter(loop)
+            bridge_a._writer = stalled_writer  # type: ignore[assignment]
+            bridge_a._relay_connected = True
+
+            # Queue a TX packet in ROM A's txBuf
+            rom_a._send_handshake()
+            tx_write_before = backend_a.read_u32(SL_MB_OFF_TX_WRITE_IDX)
+            tx_read_before = backend_a.read_u32(SL_MB_OFF_TX_READ_IDX)
+            self.assertGreater(tx_write_before, 0)
+            self.assertEqual(tx_read_before, 0)
+
+            t0 = loop.time()
+            forwarded = await bridge_a._drain_tx_from_mailbox()
+            elapsed = loop.time() - t0
+
+            self.assertEqual(forwarded, 0)
+            self.assertLess(elapsed, 0.8)
+            self.assertFalse(bridge_a.relay_connected)
+            self.assertTrue(stalled_writer.closed)
+            self.assertTrue(stalled_writer.transport.aborted)
+            # Crucial: txReadIdx was NOT advanced, so the frame stays queued for retry!
+            self.assertEqual(backend_a.read_u32(SL_MB_OFF_TX_READ_IDX), 0)
+
+            # Now connect to the real relay and verify the unread TX frame is retried & delivered
+            await bridge_a.start()
+            await tick_until(
+                [rom_a],
+                lambda: (
+                    bridge_a.relay_connected
+                    and backend_a.read_u32(SL_MB_OFF_TX_READ_IDX) >= tx_write_before
+                    and self.server.rooms_snapshot.get("stall-tx") == 1
+                ),
+                timeout=3.0,
+            )
+            await bridge_a.stop()
+
+            # Also verify _relay_loop's finally cleanup bounds writer.wait_closed()
+            # with close_timeout and aborts a stalled transport promptly.
+            stalled_close_writer = _StalledWriter(loop)
+            eof_reader = asyncio.StreamReader()
+            eof_reader.feed_eof()
+
+            async def _fake_open_connection(_host: str, _port: int):
+                bridge_a._stop_event.set()
+                return eof_reader, stalled_close_writer
+
+            bridge_a._stop_event.clear()
+            with mock.patch("asyncio.open_connection", side_effect=_fake_open_connection):
+                t0 = loop.time()
+                await bridge_a._relay_loop()
+                elapsed = loop.time() - t0
+            self.assertLess(elapsed, 0.8)
+            self.assertTrue(stalled_close_writer.closed)
+            self.assertTrue(stalled_close_writer.transport.aborted)
+            self.assertFalse(bridge_a.relay_connected)
+        finally:
+            await bridge_a.stop()
+            rom_a.close()
+
+    async def test_on_attach_oserror_recovers_and_keeps_mailbox_loop_alive(self) -> None:
+        """Thread #13: OSError during _on_attach() detaches cleanly and keeps _mailbox_loop scanning."""
+        class _FlakyOnAttachBackend(MmapFileBackend):
+            def __init__(self, path: Path) -> None:
+                super().__init__(path)
+                self.attach_attempts = 0
+                self.detach_calls = 0
+                self._fail_next_room_write = True
+
+            def attach(self) -> bool:
+                self.attach_attempts += 1
+                return super().attach()
+
+            def detach(self) -> None:
+                self.detach_calls += 1
+                super().detach()
+
+            def write_room_code(self, room: str) -> None:
+                if self._fail_next_room_write:
+                    self._fail_next_room_write = False
+                    raise OSError("Simulated emulator exit immediately after attach")
+                super().write_room_code(room)
+
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "flaky_mb_a.bin",
+            save_path=self.tmp / "flaky_save_a.json",
+            trainer_id=0x44440001,
+            trainer_name="GOLD",
+            room_code="flaky-room",
+        )
+        backend = _FlakyOnAttachBackend(self.tmp / "flaky_mb_a.bin")
+        bridge_a = SoulLinkBridge(
+            backend=backend,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="flaky-room",
+            poll_interval=0.01,
+        )
+        try:
+            await bridge_a.start()
+            await tick_until(
+                [rom_a],
+                lambda: (
+                    backend.attach_attempts >= 2
+                    and backend.detach_calls >= 1
+                    and backend.is_attached
+                    and rom_a.relay_connected
+                    and self.server.rooms_snapshot.get("flaky-room") == 1
+                ),
+                timeout=3.0,
+            )
+            self.assertTrue(all(not t.done() for t in bridge_a._tasks))
+        finally:
+            await bridge_a.stop()
+            rom_a.close()
+
+    async def test_paused_rom_across_disconnect_reconnect_still_handshakes(self) -> None:
+        """Thread #14: ROM paused across TCP disconnect & reconnect still sends HANDSHAKE on RELAY_STATUS(1,0)."""
+        rom_a, rom_b, bridge_a, bridge_b = self._make_pair(room="pause-room")
+        try:
+            await bridge_a.start()
+            await bridge_b.start()
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: rom_a.partner_online and rom_b.partner_online,
+            )
+
+            # Pause ROM A completely (do NOT call rom_a.tick()).
+            # Force-disconnect Bridge A's TCP client on the relay side so Bridge A
+            # disconnects and reconnects while ROM A is paused and never sees bridgeFlags==0.
+            handshakes_before = rom_a.handshakes_sent
+            target_client = next(
+                c for c in list(self.server._clients) if c.trainer_id == rom_a.trainer_id
+            )
+            target_client.request_close(abort=True)
+
+            # Wait until ROM B observes ROM A leaving and Bridge A has reconnected to TCP
+            await tick_until([rom_b], lambda: not rom_b.partner_online, timeout=3.0)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 3.0
+            while not bridge_a.relay_connected and loop.time() < deadline:
+                await asyncio.sleep(0.01)
+            self.assertTrue(bridge_a.relay_connected)
+
+            # Even if ROM A never observed offline RELAY_STATUS(0,0,0), verify
+            # directly that RELAY_STATUS(1,0,1) causes ROM A to send a fresh HANDSHAKE
+            # and rejoin the room when unpaused!
+            new_pid = 0x88000001
+            rom_b.catch_mon(
+                SoulLinkMonRecord(
+                    personality=new_pid,
+                    ot_id=rom_b.trainer_id,
+                    species=25,
+                    met_location=31,
+                    hp=22,
+                    max_hp=22,
+                    level=5,
+                )
+            )
+
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: (
+                    rom_a.handshakes_sent > handshakes_before
+                    and rom_a.partner_online
+                    and rom_b.partner_online
+                    and new_pid in rom_a.partner_roster
+                ),
+                timeout=4.0,
+            )
+
+            # Also verify SimulatedRomInstance directly handles RELAY_STATUS(1,0,1)
+            # without an intervening (0,0,0) (exact paused-ROM edge case):
+            hs_count = rom_a.handshakes_sent
+            rom_a._handle_packet(
+                SoulLinkPacketHeader(pkt_type=SL_PKT_RELAY_STATUS, payload_len=SL_RELAY_STATUS_SIZE),
+                RelayStatusPayload(connected_to_relay=1, partner_online=0, peer_count=1),
+            )
+            self.assertEqual(rom_a.handshakes_sent, hs_count + 1)
+        finally:
+            await bridge_a.stop()
+            await bridge_b.stop()
+            rom_a.close()
+            rom_b.close()
+
+    async def test_relay_slow_client_queue_overflow_disconnects_instead_of_dropping(self) -> None:
+        """Thread #17: Relay disconnects slow client on send_queue overflow instead of dropping snapshot chunks."""
+        small_relay = SoulLinkRelayServer(
+            host="127.0.0.1",
+            port=0,
+            max_room_size=2,
+            send_queue_size=3,
+            close_timeout=0.2,
+        )
+        await small_relay.start()
+        try:
+            port = small_relay.bound_port
+            r_a, w_a = await asyncio.open_connection("127.0.0.1", port)
+            r_b, w_b = await asyncio.open_connection("127.0.0.1", port)
+            try:
+                w_a.write(pack_packet(HandshakePayload(trainer_id=0xA1, room_code="slow-q"), seq=1))
+                w_b.write(pack_packet(HandshakePayload(trainer_id=0xB2, room_code="slow-q"), seq=1))
+                await w_a.drain()
+                await w_b.drain()
+
+                # Wait until both clients are in room
+                loop = asyncio.get_running_loop()
+                deadline = loop.time() + 2.0
+                while small_relay.rooms_snapshot.get("slow-q") != 2 and loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertEqual(small_relay.rooms_snapshot.get("slow-q"), 2)
+
+                # Pause client B's writer_task so its send_queue cannot drain
+                client_b = next(c for c in list(small_relay._clients) if c.trainer_id == 0xB2)
+                assert client_b.writer_task is not None
+                client_b.writer_task.cancel()
+                try:
+                    await client_b.writer_task
+                except asyncio.CancelledError:
+                    pass
+                # Re-open closed flag so we isolate enqueue() overflow behavior cleanly
+                client_b.closed = False
+
+                # Enqueue 3 snapshot chunks (fills queue of size 3)
+                chunk_frames = [
+                    pack_packet(
+                        FullSnapshotPayload(
+                            revision=1,
+                            total_mons=4,
+                            start_index=i,
+                            count=1,
+                            flags=SL_SNAPSHOT_FLAG_IS_LAST_CHUNK if i == 3 else 0,
+                            mons=[SoulLinkMonRecord(personality=0x9000 + i, species=16 + i, level=5)],
+                        ),
+                        seq=10 + i,
+                    )
+                    for i in range(4)
+                ]
+                self.assertTrue(client_b.enqueue(chunk_frames[0]))
+                self.assertTrue(client_b.enqueue(chunk_frames[1]))
+                self.assertTrue(client_b.enqueue(chunk_frames[2]))
+                # 4th chunk overflows -> must NOT drop chunk 0; must return False and disconnect client_b!
+                self.assertFalse(client_b.enqueue(chunk_frames[3]))
+                self.assertTrue(client_b.closed)
+                # Verify chunk 0 was NOT silently evicted from send_queue
+                self.assertEqual(client_b.send_queue.get_nowait(), chunk_frames[0])
+
+                # Wait for client_b to be removed from room cleanly
+                deadline = loop.time() + 2.0
+                while small_relay.rooms_snapshot.get("slow-q", 0) != 1 and loop.time() < deadline:
+                    await asyncio.sleep(0.01)
+                self.assertEqual(small_relay.rooms_snapshot.get("slow-q"), 1)
+            finally:
+                for w in (w_a, w_b):
+                    w.close()
+                    try:
+                        await w.wait_closed()
+                    except Exception:
+                        pass
+        finally:
+            await small_relay.stop()
+
+    async def test_stale_trainer_replacement_pulses_offline_online_and_triggers_fresh_sync(self) -> None:
+        """Thread #18: Replacing a stale trainerId pulses partnerOnline 1->0->1 on surviving peer and triggers fresh sync."""
+        # Part A: Verify exact RELAY_STATUS(1,0,1) -> RELAY_STATUS(1,1,2) pulse on surviving raw TCP peer
+        r_a, w_a = await asyncio.open_connection("127.0.0.1", self.port)
+        r_b1, w_b1 = await asyncio.open_connection("127.0.0.1", self.port)
+        try:
+            w_a.write(pack_packet(HandshakePayload(trainer_id=0xAAA1, room_code="pulse-room"), seq=1))
+            await w_a.drain()
+            # Consume A's initial solo RELAY_STATUS(1,0,1)
+            res = await asyncio.wait_for(read_framed_packet(r_a), timeout=1.0)
+            self.assertIsNotNone(res)
+
+            w_b1.write(pack_packet(HandshakePayload(trainer_id=0xBBB2, room_code="pulse-room"), seq=1))
+            await w_b1.drain()
+            # Consume A's RELAY_STATUS(1,1,2) + B1's HANDSHAKE
+            for _ in range(2):
+                res = await asyncio.wait_for(read_framed_packet(r_a), timeout=1.0)
+                self.assertIsNotNone(res)
+
+            # Now B2 reconnects with the SAME trainerId=0xBBB2 while B1's TCP socket is still open (stale)
+            r_b2, w_b2 = await asyncio.open_connection("127.0.0.1", self.port)
+            try:
+                w_b2.write(pack_packet(HandshakePayload(trainer_id=0xBBB2, room_code="pulse-room"), seq=2))
+                await w_b2.drain()
+
+                # Surviving peer A MUST receive RELAY_STATUS(1,0,1), then RELAY_STATUS(1,1,2), then B2's HANDSHAKE!
+                pkt1 = await asyncio.wait_for(read_framed_packet(r_a), timeout=1.0)
+                pkt2 = await asyncio.wait_for(read_framed_packet(r_a), timeout=1.0)
+                pkt3 = await asyncio.wait_for(read_framed_packet(r_a), timeout=1.0)
+                assert pkt1 is not None and pkt2 is not None and pkt3 is not None
+
+                _, status_off = unpack_packet(pkt1[2])
+                _, status_on = unpack_packet(pkt2[2])
+                _, hs_b2 = unpack_packet(pkt3[2])
+
+                self.assertIsInstance(status_off, RelayStatusPayload)
+                self.assertEqual(status_off.connected_to_relay, 1)
+                self.assertEqual(status_off.partner_online, 0)
+                self.assertEqual(status_off.peer_count, 1)
+
+                self.assertIsInstance(status_on, RelayStatusPayload)
+                self.assertEqual(status_on.connected_to_relay, 1)
+                self.assertEqual(status_on.partner_online, 1)
+                self.assertEqual(status_on.peer_count, 2)
+
+                self.assertIsInstance(hs_b2, HandshakePayload)
+                self.assertEqual(hs_b2.trainer_id, 0xBBB2)
+            finally:
+                w_b2.close()
+                await w_b2.wait_closed()
+        finally:
+            for w in (w_a, w_b1):
+                w.close()
+                try:
+                    await w.wait_closed()
+                except Exception:
+                    pass
+
+        # Part B: E2E with SimulatedRomInstance + SoulLinkBridge verifying surviving ROM A sends fresh FULL_SNAPSHOT
+        rom_a, rom_b1, bridge_a, bridge_b1 = self._make_pair(room="pulse-e2e")
+        starter_a_pid = 0xAA111111
+        rom_a.add_initial_starter(
+            SoulLinkMonRecord(
+                personality=starter_a_pid,
+                ot_id=rom_a.trainer_id,
+                species=155,
+                met_location=126,
+                hp=20,
+                max_hp=20,
+                level=5,
+                location=SL_LOC_PARTY,
+            )
+        )
+        rom_b2 = SimulatedRomInstance(
+            mailbox_path=self.tmp / "mb_b2.bin",
+            save_path=self.tmp / "save_b2.json",
+            trainer_id=rom_b1.trainer_id,  # SAME trainer_id replacing stale B1
+            trainer_name="SILVER",
+            room_code="pulse-e2e",
+        )
+        bridge_b2 = SoulLinkBridge(
+            backend=MmapFileBackend(self.tmp / "mb_b2.bin"),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="pulse-e2e",
+            poll_interval=0.005,
+        )
+        try:
+            await bridge_a.start()
+            await bridge_b1.start()
+            await tick_until(
+                [rom_a, rom_b1],
+                lambda: rom_a.partner_online and starter_a_pid in rom_b1.partner_roster,
+            )
+
+            # Leave bridge_b1 open/stale and connect bridge_b2 with same trainer_id
+            snaps_before = rom_a.full_snapshots_sent
+            await bridge_b2.start()
+            await tick_until(
+                [rom_a, rom_b2],
+                lambda: (
+                    rom_a.full_snapshots_sent > snaps_before
+                    and starter_a_pid in rom_b2.partner_roster
+                ),
+                timeout=4.0,
+            )
+        finally:
+            await bridge_a.stop()
+            await bridge_b1.stop()
+            await bridge_b2.stop()
+            rom_a.close()
+            rom_b1.close()
+            rom_b2.close()
+
+    async def test_relay_wait_closed_timeout_aborts_stalled_transport(self) -> None:
+        """Thread #19: Relay _client_loop bounds wait_closed() with close_timeout and aborts stalled transport."""
+        class _HangingTransport:
+            def __init__(self) -> None:
+                self.aborted = False
+
+            def abort(self) -> None:
+                self.aborted = True
+
+        class _HangingWriter:
+            def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+                self.transport = _HangingTransport()
+                self.closed = False
+                self._never: asyncio.Future[None] = loop.create_future()
+
+            def get_extra_info(self, name: str, default=None):
+                if name == "peername":
+                    return ("127.0.0.1", 55555)
+                return default
+
+            def write(self, data: bytes) -> None:
+                pass
+
+            async def drain(self) -> None:
+                pass
+
+            def close(self) -> None:
+                self.closed = True
+
+            async def wait_closed(self) -> None:
+                await self._never
+
+        relay = SoulLinkRelayServer(host="127.0.0.1", port=0, close_timeout=0.1)
+        loop = asyncio.get_running_loop()
+        reader = asyncio.StreamReader()
+        reader.feed_eof()
+        writer = _HangingWriter(loop)
+
+        t0 = loop.time()
+        await relay._client_loop(reader, writer)  # type: ignore[arg-type]
+        elapsed = loop.time() - t0
+
+        self.assertLess(elapsed, 0.8)
+        self.assertTrue(writer.closed)
+        self.assertTrue(writer.transport.aborted)
+        self.assertEqual(len(relay._clients), 0)
+
+    async def test_rom_reset_during_inflight_tcp_send_does_not_corrupt_tx_read_idx(self) -> None:
+        """Threads #15 & #20: ROM sessionGen reset during in-flight _send_tcp_frame does not overwrite txReadIdx."""
+        rom_a, rom_b, bridge_a, bridge_b = self._make_pair(room="reset-gen")
+        starter_b_pid = 0xBB222222
+        rom_b.add_initial_starter(
+            SoulLinkMonRecord(
+                personality=starter_b_pid,
+                ot_id=rom_b.trainer_id,
+                species=158,
+                met_location=126,
+                hp=21,
+                max_hp=21,
+                level=5,
+                location=SL_LOC_PARTY,
+            )
+        )
+        try:
+            await bridge_a.start()
+            await bridge_b.start()
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: rom_a.partner_online and rom_b.partner_online and starter_b_pid in rom_a.partner_roster,
+            )
+
+            # Intercept bridge_a._send_tcp_frame once so that WHILE it is awaiting,
+            # ROM A performs a soft-reset preserving Bridge-owned fields (Lua #15 semantics)
+            # and bumping sessionGen from 1 -> 2.
+            orig_send = bridge_a._send_tcp_frame
+            reset_triggered = False
+
+            async def _send_with_midflight_reset(frame: bytes) -> bool:
+                nonlocal reset_triggered
+                if not reset_triggered:
+                    reset_triggered = True
+                    # Simulate ROM soft-reset right before TCP send returns:
+                    # sessionGen bumps 1->2, txWriteIdx->0, rxReadIdx->0, romHeartbeat->1,
+                    # while Bridge-owned fields (txReadIdx/rxWriteIdx/roomCode) remain intact!
+                    rom_a.soft_reset(preserve_bridge_fields=True)
+                    # Also simulate ROM clearing its own txReadIdx to 0 on reboot
+                    rom_a._write_u32(SL_MB_OFF_TX_READ_IDX, 0)
+                    # Clear partner roster to prove post-reset resync repopulates it
+                    rom_a.partner_roster.clear()
+                return await orig_send(frame)
+
+            bridge_a._send_tcp_frame = _send_with_midflight_reset  # type: ignore[method-assign]
+
+            # Trigger an outbound TX frame from ROM A
+            rom_a.catch_mon(
+                SoulLinkMonRecord(
+                    personality=0xAA999999,
+                    ot_id=rom_a.trainer_id,
+                    species=16,
+                    met_location=29,
+                    hp=16,
+                    max_hp=16,
+                    level=3,
+                )
+            )
+
+            # Wait for the intercepted send + reset to occur and for Bridge A to detect
+            # sessionGen=2, reset indices cleanly (without writing stale txReadIdx!),
+            # re-inject RELAY_STATUS(1,0,1), and resync ROM A with ROM B!
+            await tick_until(
+                [rom_a, rom_b],
+                lambda: (
+                    reset_triggered
+                    and bridge_a._last_session_gen == 2
+                    and rom_a.partner_online
+                    and starter_b_pid in rom_a.partner_roster
+                ),
+                timeout=4.0,
+            )
+
+            # Verify txReadIdx is consistent with post-reset txWriteIdx (never corrupted to pre-reset offset)
+            tx_read_after = rom_a._read_u32(SL_MB_OFF_TX_READ_IDX)
+            tx_write_after = rom_a._read_u32(SL_MB_OFF_TX_WRITE_IDX)
+            self.assertEqual(tx_read_after, tx_write_after)
+
+            # Also unit-test the exact guard inside _drain_tx_from_mailbox directly:
+            # write a 48-byte frame at txBuf[0..48], bump sessionGen mid-send, assert txReadIdx stays 0!
+            rom_c = SimulatedRomInstance(
+                mailbox_path=self.tmp / "reset_direct.bin",
+                save_path=self.tmp / "reset_direct_save.json",
+                trainer_id=0x55550001,
+                trainer_name="RED",
+                room_code="reset-dir",
+            )
+            backend_c = MmapFileBackend(self.tmp / "reset_direct.bin")
+            bridge_c = SoulLinkBridge(
+                backend=backend_c,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room="reset-dir",
+            )
+            try:
+                self.assertTrue(backend_c.attach())
+                bridge_c._on_attach()
+                bridge_c._relay_connected = True
+                rom_c._send_handshake()
+                self.assertGreater(backend_c.read_u32(SL_MB_OFF_TX_WRITE_IDX), 0)
+                self.assertEqual(backend_c.read_u32(SL_MB_OFF_TX_READ_IDX), 0)
+
+                async def _reset_during_send(_frame: bytes) -> bool:
+                    rom_c.soft_reset(preserve_bridge_fields=False)
+                    return True
+
+                bridge_c._send_tcp_frame = _reset_during_send  # type: ignore[method-assign]
+                forwarded = await bridge_c._drain_tx_from_mailbox()
+                self.assertEqual(forwarded, 0)
+                # Stale txReadIdx MUST NOT have been written over the freshly reset mailbox!
+                self.assertEqual(backend_c.read_u32(SL_MB_OFF_TX_READ_IDX), 0)
+                self.assertEqual(backend_c.read_u32(SL_MB_OFF_SESSION_GEN), 2)
+            finally:
+                backend_c.detach()
+                rom_c.close()
+        finally:
+            await bridge_a.stop()
+            await bridge_b.stop()
+            rom_a.close()
+            rom_b.close()
+
+    def test_emu_bridge_lua_preserves_bridge_fields_on_soft_reset(self) -> None:
+        """Thread #15: emu_bridge.lua never overwrites Bridge-owned fields on ROM reset and coordinates rxBuf sync."""
+        lua_bin = shutil.which("lua")
+        if lua_bin is None:
+            self.skipTest("lua interpreter not available")
+
+        lua_script = Path(__file__).resolve().parent / "emu_bridge.lua"
+        mb_file = self.tmp / "lua_mb.bin"
+
+        # Pre-populate mmap file as if Python bridge is already running on sessionGen=1
+        initial_hdr = MailboxHeader(
+            rom_heartbeat=50,
+            bridge_heartbeat=42,
+            bridge_flags=SL_BRIDGE_FLAG_RELAY_CONNECTED | SL_BRIDGE_FLAG_PARTNER_ONLINE,
+            rom_flags=SL_ROM_FLAG_SAVE_LOADED,
+            room_code="johto",
+            tx_write_idx=128,
+            tx_read_idx=128,
+            rx_write_idx=256,
+            rx_read_idx=256,
+            session_gen=1,
+        )
+        blob = bytearray(SL_MAILBOX_TOTAL_SIZE)
+        blob[:SL_MAILBOX_HEADER_SIZE] = initial_hdr.pack()
+        # Fill old rxBuf bytes with 0xAA to prove stale bytes are NOT copied to freshly reset ROM
+        blob[SL_MAILBOX_RX_OFFSET : SL_MAILBOX_RX_OFFSET + 256] = b"\xAA" * 256
+        mb_file.write_bytes(bytes(blob))
+
+        harness = r"""
+local script_path = arg[1]
+local mb_path = arg[2]
+
+-- Simulate BizHawk Main RAM containing a freshly soft-reset ROM mailbox at offset 0x0000
+local ram = {}
+for i = 0, 0x3000 do ram[i] = 0 end
+
+local function write_u32_ram(addr, v)
+    ram[addr] = v % 256
+    ram[addr + 1] = math.floor(v / 256) % 256
+    ram[addr + 2] = math.floor(v / 65536) % 256
+    ram[addr + 3] = math.floor(v / 16777216) % 256
+end
+
+local function write_u16_ram(addr, v)
+    ram[addr] = v % 256
+    ram[addr + 1] = math.floor(v / 256) % 256
+end
+
+local function read_u32_ram(addr)
+    return (ram[addr] or 0)
+        + (ram[addr + 1] or 0) * 256
+        + (ram[addr + 2] or 0) * 65536
+        + (ram[addr + 3] or 0) * 16777216
+end
+
+-- Freshly reset ROM mailbox at addr=0: sessionGen=2, romHeartbeat=1, indices=0
+write_u32_ram(0x0000, 0x424D4C53)
+write_u32_ram(0x0004, 0x3130584F)
+write_u16_ram(0x0008, 1)
+write_u16_ram(0x000A, 4096)
+write_u32_ram(0x000C, 1)    -- romHeartbeat
+write_u32_ram(0x0018, 1)    -- romFlags
+write_u32_ram(0x0054, 2)    -- sessionGen = 2 (reset!)
+
+memory = {
+    usememorydomain = function(_) end,
+    read_u8 = function(addr) return ram[addr] or 0 end,
+    write_u8 = function(addr, val) ram[addr] = val % 256 end,
+    read_u16_le = function(addr) return (ram[addr] or 0) + (ram[addr + 1] or 0) * 256 end,
+    read_u32_le = function(addr) return read_u32_ram(addr) end,
+    write_u32_le = function(addr, val) write_u32_ram(addr, val) end,
+}
+
+console = { log = function(_) end }
+
+local frames = 0
+local function read_file_u32(offset)
+    local f = assert(io.open(mb_path, "rb"))
+    f:seek("set", offset)
+    local s = f:read(4)
+    f:close()
+    local b1, b2, b3, b4 = string.byte(s, 1, 4)
+    return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+end
+
+local function write_file_bytes(offset, data)
+    local f = assert(io.open(mb_path, "r+b"))
+    f:seek("set", offset)
+    f:write(data)
+    f:flush()
+    f:close()
+end
+
+local function pack_u32(v)
+    local b1 = v % 256; v = math.floor(v / 256)
+    local b2 = v % 256; v = math.floor(v / 256)
+    local b3 = v % 256; v = math.floor(v / 256)
+    local b4 = v % 256
+    return string.char(b1, b2, b3, b4)
+end
+
+emu = {
+    frameadvance = function()
+        frames = frames + 1
+        if frames == 1 then
+            -- Frame 1: Lua just rediscovered freshly reset ROM while file had old Bridge fields.
+            -- Bridge-owned fields MUST NOT be clobbered!
+            assert(read_file_u32(0x0010) == 42, "bridgeHeartbeat clobbered!")
+            assert(read_file_u32(0x0014) == 3, "bridgeFlags clobbered!")
+            assert(read_file_u32(0x0030) == 128, "txReadIdx clobbered!")
+            assert(read_file_u32(0x0034) == 256, "rxWriteIdx clobbered!")
+            -- ROM-owned sessionGen=2 MUST be published to file!
+            assert(read_file_u32(0x0054) == 2, "sessionGen not synced to file!")
+        elseif frames == 2 then
+            -- Frame 2: Bridge has not reset indices yet -> ROM MUST NOT receive stale txReadIdx/rxWriteIdx!
+            assert(read_u32_ram(0x0030) == 0, "stale txReadIdx leaked into reset ROM!")
+            assert(read_u32_ram(0x0034) == 0, "stale rxWriteIdx leaked into reset ROM!")
+            assert(ram[0x1060] == 0, "stale rxBuf bytes leaked into reset ROM!")
+            -- Now simulate Python bridge detecting sessionGen=2: resets txReadIdx=0, rxWriteIdx=0,
+            -- writes fresh 4-byte marker into rxBuf[0..4], sets rxWriteIdx=4, ticks bridgeHeartbeat=44.
+            write_file_bytes(0x0030, pack_u32(0))
+            write_file_bytes(0x1060, "\x4C\x53\x07\x00")
+            write_file_bytes(0x0034, pack_u32(4))
+            write_file_bytes(0x0010, pack_u32(44))
+        elseif frames == 3 then
+            -- Frame 3: Bridge acked reset -> Lua MUST copy fresh rxBuf[0..4] and rxWriteIdx=4 to ROM!
+            assert(read_u32_ram(0x0030) == 0, "txReadIdx mismatch after bridge reset!")
+            assert(read_u32_ram(0x0034) == 4, "rxWriteIdx not updated after bridge reset!")
+            assert(ram[0x1060] == 0x4C and ram[0x1061] == 0x53 and ram[0x1062] == 0x07, "fresh rxBuf not copied!")
+            os.exit(0)
+        end
+    end
+}
+
+dofile(script_path)
+"""
+        harness_path = self.tmp / "lua_harness.lua"
+        harness_path.write_text(harness, encoding="utf-8")
+        env = dict(os.environ)
+        env["SOULLINK_MAILBOX_FILE"] = str(mb_file)
+        proc = subprocess.run(
+            [lua_bin, str(harness_path), str(lua_script), str(mb_file)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"emu_bridge.lua harness failed (rc={proc.returncode}):\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}",
+        )
 
 
 if __name__ == "__main__":

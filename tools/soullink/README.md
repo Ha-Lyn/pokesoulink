@@ -122,7 +122,7 @@ Todos os campos são **little-endian (`<`)**:
   7. `SL_PKT_RELAY_STATUS` (`4 B`)
 - **Registro de Pokémon (`SoulLinkMonRecord`, `32 bytes`, `<IIHHHHHHIBBBBI`)**: PID, OT ID, species, heldItem, metLocation, hp, maxHp, flags (`FORM`, `GENDER`, `IS_EGG`, `IS_SHINY`, `IS_DEAD`), status, level, location, boxIdx, slotIdx, lastUpdateTick.
 - **RAM Mailbox (`SoulLinkMailbox`, `0x2060` = `8288 bytes`)**:
-  - `0x0000..0x005F`: cabeçalho (`SLMBOX01`, `version=1`, `ringSize=4096`, heartbeats, flags, `roomCode[16]`, ponteiros single-writer `txWriteIdx`/`txReadIdx`/`rxWriteIdx`/`rxReadIdx`, revisões e metadados).
+  - `0x0000..0x005F`: cabeçalho (`SLMBOX01`, `version=1`, `ringSize=4096`, heartbeats, flags, `roomCode[16]` com até 15 caracteres ASCII + NUL, ponteiros single-writer `txWriteIdx`/`txReadIdx`/`rxWriteIdx`/`rxReadIdx`, revisões, `partnerStatePtr`, `sessionGen` em `0x0054` para coordenação de reset e metadados).
   - `0x0060..0x105F`: `txBuf[4096]` (ROM -> Bridge).
   - `0x1060..0x205F`: `rxBuf[4096]` (Bridge -> ROM).
 

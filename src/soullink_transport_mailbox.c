@@ -3,9 +3,11 @@
 #include "global.h"
 
 typedef char sl_assert_mailbox_size[(sizeof(SoulLinkMailbox) == 0x2060) ? 1 : -1];
+typedef char sl_assert_mailbox_session_gen_off[(offsetof(SoulLinkMailbox, sessionGen) == 0x0054) ? 1 : -1];
 typedef char sl_assert_mailbox_tx_off[(offsetof(SoulLinkMailbox, txBuf) == 0x0060) ? 1 : -1];
 typedef char sl_assert_mailbox_rx_off[(offsetof(SoulLinkMailbox, rxBuf) == 0x1060) ? 1 : -1];
 typedef char sl_assert_mailbox_ring_pow2[((SOULLINK_RING_SIZE & (SOULLINK_RING_SIZE - 1u)) == 0u) ? 1 : -1];
+typedef char sl_assert_room_code_max[(SOULLINK_ROOM_CODE_MAX_CHARS == (SOULLINK_ROOM_CODE_LEN - 1u)) ? 1 : -1];
 
 #define SOULLINK_MAILBOX_HDR_SIZE 0x60u
 #define SOULLINK_RING_MASK        (SOULLINK_RING_SIZE - 1u)
@@ -56,6 +58,7 @@ void SoulLinkTransport_Init(void) {
     gSoulLinkMailbox.magic1 = SOULLINK_MAILBOX_MAGIC_1;
     gSoulLinkMailbox.version = SOULLINK_MAILBOX_VERSION;
     gSoulLinkMailbox.ringSize = SOULLINK_RING_SIZE;
+    gSoulLinkMailbox.sessionGen = ((u32)OS_GetTick() ^ 0xA55A1337u) | 1u;
     DC_FlushRange(&gSoulLinkMailbox, sizeof(gSoulLinkMailbox));
 }
 

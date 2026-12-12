@@ -987,6 +987,12 @@ BOOL BtlCmd_TryFaintMon(BattleSystem *battleSystem, BattleContext *ctx) {
         ctx->battleStatus |= MaskOfFlagNo(battlerId) << BATTLE_STATUS_FAINTED_SHIFT;
         ctx->totalTimesFainted[battlerId]++;
         UpdateFriendshipFainted(battleSystem, ctx, battlerId);
+        if (BattleSystem_GetFieldSide(battleSystem, battlerId) == 0
+            && (BattleSystem_GetBattleType(battleSystem)
+                & (BATTLE_TYPE_LINK | BATTLE_TYPE_SAFARI | BATTLE_TYPE_FRONTIER | BATTLE_TYPE_PAL_PARK | BATTLE_TYPE_TUTORIAL)) == 0) {
+            Pokemon *faintedMon = BattleSystem_GetPartyMon(battleSystem, battlerId, ctx->selectedMonIndex[battlerId]);
+            SoulLink_OnBattleMonFainted(SaveData_Get(), faintedMon);
+        }
     }
 
     return FALSE;

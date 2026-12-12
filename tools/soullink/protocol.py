@@ -99,6 +99,7 @@ SL_EVENT_UPDATED = MonEventType.UPDATED
 # ---------------------------------------------------------------------------
 
 SL_ROOM_CODE_LEN = 16
+SL_ROOM_CODE_MAX_CHARS = SL_ROOM_CODE_LEN - 1  # 15 ASCII chars + NUL terminator
 SL_PARTY_SIZE = 6
 SL_SNAPSHOT_MAX_COUNT = 12
 SL_SNAPSHOT_FLAG_IS_LAST_CHUNK = 0x01
@@ -136,7 +137,7 @@ SL_MAILBOX_SIGNATURE = b"SLMBOX01"
 SL_MAILBOX_VERSION = 1
 SL_MAILBOX_RING_SIZE = 4096
 
-SL_MAILBOX_HEADER_FMT = "<IIHHIIII16sIIIIIIIIHHI3I"
+SL_MAILBOX_HEADER_FMT = "<IIHHIIII16sIIIIIIIIHHII2I"
 SL_MAILBOX_HEADER_SIZE = struct.calcsize(SL_MAILBOX_HEADER_FMT)  # 0x0060 (96 bytes)
 SL_MAILBOX_TX_OFFSET = 0x0060
 SL_MAILBOX_RX_OFFSET = 0x1060
@@ -163,7 +164,8 @@ SL_MB_OFF_PARTNER_TRAINER_ID = 0x0048
 SL_MB_OFF_LOCAL_MON_COUNT = 0x004C
 SL_MB_OFF_PARTNER_MON_COUNT = 0x004E
 SL_MB_OFF_PARTNER_STATE_PTR = 0x0050
-SL_MB_OFF_RESERVED = 0x0054
+SL_MB_OFF_SESSION_GEN = 0x0054
+SL_MB_OFF_RESERVED = 0x0058
 SL_MB_OFF_TX_BUF = SL_MAILBOX_TX_OFFSET
 SL_MB_OFF_RX_BUF = SL_MAILBOX_RX_OFFSET
 
@@ -198,10 +200,29 @@ class ProtocolError(ValueError):
 # ---------------------------------------------------------------------------
 
 
+def validate_room_code(room_code: str) -> str:
+    """Validate and normalize a room code (max 15 ASCII chars + NUL terminator)."""
+    cleaned = room_code.strip()
+    try:
+        raw = cleaned.encode("ascii")
+    except UnicodeEncodeError as exc:
+        raise ProtocolError(
+            f"Room code must contain only ASCII characters: {room_code!r}"
+        ) from exc
+    if b"\x00" in raw:
+        raise ProtocolError("Room code must not contain NUL bytes")
+    if len(raw) > SL_ROOM_CODE_MAX_CHARS:
+        raise ProtocolError(
+            f"Room code length {len(raw)} exceeds maximum of "
+            f"{SL_ROOM_CODE_MAX_CHARS} ASCII characters"
+        )
+    return cleaned
+
+
 def encode_room_code(room_code: str) -> bytes:
-    """Encode a room code into 16 null-padded ASCII bytes."""
-    raw = room_code.strip().encode("ascii", errors="ignore")[:SL_ROOM_CODE_LEN]
-    return raw.ljust(SL_ROOM_CODE_LEN, b"\x00")
+    """Encode a room code (<= 15 ASCII chars) into 16 NUL-terminated bytes."""
+    cleaned = validate_room_code(room_code)
+    return cleaned.encode("ascii").ljust(SL_ROOM_CODE_LEN, b"\x00")
 
 
 def decode_room_code(raw: bytes) -> str:
@@ -726,7 +747,8 @@ class MailboxHeader:
     local_mon_count: int = 0
     partner_mon_count: int = 0
     partner_state_ptr: int = 0
-    reserved: tuple[int, int, int] = (0, 0, 0)
+    session_gen: int = 0
+    reserved: tuple[int, int] = (0, 0)
 
     def pack(self) -> bytes:
         return struct.pack(
@@ -751,9 +773,9 @@ class MailboxHeader:
             self.local_mon_count & 0xFFFF,
             self.partner_mon_count & 0xFFFF,
             self.partner_state_ptr & 0xFFFFFFFF,
+            self.session_gen & 0xFFFFFFFF,
             self.reserved[0] & 0xFFFFFFFF,
             self.reserved[1] & 0xFFFFFFFF,
-            self.reserved[2] & 0xFFFFFFFF,
         )
 
     @classmethod
@@ -784,7 +806,8 @@ class MailboxHeader:
             local_mon_count=vals[17],
             partner_mon_count=vals[18],
             partner_state_ptr=vals[19],
-            reserved=(vals[20], vals[21], vals[22]),
+            session_gen=vals[20],
+            reserved=(vals[21], vals[22]),
         )
 
     def is_valid(self) -> bool:
