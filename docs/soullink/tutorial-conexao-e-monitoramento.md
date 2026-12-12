@@ -1,5 +1,7 @@
 # Tutorial — Como Configurar a Conexão SoulLink e Acompanhar em Tempo Real
 
+> **Idioma:** Português | [English](connection-and-monitoring-tutorial.md)
+
 Este guia explica passo a passo como conectar **duas instâncias de Pokémon HeartGold** rodando a ROM do `pokesoulink` (PC A ↔ PC B) usando o **Mini Relay TCP** e o **RAM Mailbox Bridge**, além de mostrar como acompanhar os Pokémon e estados do parceiro em tempo real e validar a persistência local no save (`.sav` / `.dsv`).
 
 ---
