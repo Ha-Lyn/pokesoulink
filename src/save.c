@@ -940,6 +940,7 @@ int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *p
     u32 saveno0;
     u32 saveno1;
     BOOL ok1;
+    BOOL ok2;
 
     if (saveData == NULL || data == NULL || probeBuf == NULL || data == probeBuf
         || idx < 0 || idx >= gNumExtraSaveChunkHeaders) {
@@ -969,6 +970,13 @@ int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *p
     valid1 = readOk1 && ValidateChunk(saveData, probeBuf, idx, dataSize);
     saveno1 = valid1 ? SaveArray_GetFooterSaveNo(probeBuf, dataSize) : 0u;
 
+    if (!readOk0 || !readOk1) {
+        // Card read failed on at least one mirror; defer the checkpoint rather than
+        // risking overwriting a mirror whose current generation could not be read.
+        Sys_ClearSleepDisableFlag(1);
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
     if (valid0 && valid1) {
         if (SaveCounterCompare(saveno0, saveno1) >= 0) {
             nextSaveno = saveno0 + 1u;
@@ -987,15 +995,10 @@ int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *p
         nextSaveno = saveno1 + 1u;
         firstSector = sector0;
         secondSector = sector1;
-    } else if (readOk0 && readOk1) {
+    } else {
         nextSaveno = 1u;
         firstSector = sector0;
         secondSector = sector1;
-    } else {
-        // Card read failed on at least one mirror and no valid copy was confirmed;
-        // defer the write rather than inventing a sequence number or clobbering unknown data.
-        Sys_ClearSleepDisableFlag(1);
-        return WRITE_STATUS_TOTAL_FAIL;
     }
 
     CreateChunkFooterWithSaveNo(data, idx, dataSize, nextSaveno);
@@ -1011,9 +1014,9 @@ int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *p
         return WRITE_STATUS_TOTAL_FAIL;
     }
 
-    (void)FlashWriteChunkNonFatal(secondSector * SAVE_SECTOR_SIZE, data, size);
+    ok2 = FlashWriteChunkNonFatal(secondSector * SAVE_SECTOR_SIZE, data, size);
     Sys_ClearSleepDisableFlag(1);
-    return WRITE_STATUS_SUCCESS;
+    return ok2 ? WRITE_STATUS_SUCCESS : WRITE_STATUS_NEXT;
 }
 
 int WriteExtraSaveChunkKeyed(SaveData *saveData, int idx, void *data) {

@@ -212,15 +212,24 @@ When `--state-file /tmp/soullink_state.json` is passed, the bridge atomically wr
 You can open a second terminal to watch your partner's live party refresh every second:
 
 ```bash
-watch -n 1 'python3 -c "
-import json
-d = json.load(open(\"/tmp/soullink_state.json\"))
-print(f\"Room: {d[\x27room\x27]} | Relay: {d[\x27relay_connected\x27]} | Partner online: {d[\x27partner_online\x27]} ({d[\x27partner\x27][\x27trainer_name\x27]})\")
-print(f\"Partner roster: {len(d[\x27partner\x27][\x27roster\x27])} Pokemon\")
-for i, m in enumerate(d[\x27partner\x27][\x27party\x27], 1):
-    dead = \" [DEAD]\" if m.get(\x27is_dead\x27) else \"\"
-    print(f\"  #{i} species={m[\x27species\x27]:>3} Lv.{m[\x27level\x27]:<3} HP {m[\x27hp\x27]:>3}/{m[\x27max_hp\x27]:<3} loc={m[\x27location_name\x27]} area={m[\x27met_location\x27]}{dead}\")
-"'
+python3 - <<'PY'
+import json, time
+
+try:
+    while True:
+        with open("/tmp/soullink_state.json", "r", encoding="utf-8") as f:
+            d = json.load(f)
+        p = d["partner"]
+        print("\033[H\033[J", end="")
+        print(f"Room: {d['room']} | Relay: {d['relay_connected']} | Partner online: {d['partner_online']} ({p['trainer_name']})")
+        print(f"Partner roster: {len(p['roster'])} Pokemon")
+        for i, m in enumerate(p["party"], 1):
+            dead = " [DEAD]" if m.get("is_dead") else ""
+            print(f"  #{i} species={m['species']:>3} Lv.{m['level']:<3} HP {m['hp']:>3}/{m['max_hp']:<3} loc={m['location_name']} area={m['met_location']}{dead}")
+        time.sleep(1)
+except KeyboardInterrupt:
+    pass
+PY
 ```
 
 *(Note: if `--state-file` becomes temporarily unwritable, the bridge logs a warning and keeps forwarding packets without dropping the connection.)*
@@ -234,19 +243,51 @@ Whenever you **save the game normally via the in-game SAVE menu**, the ROM autom
 To inspect your `.sav` or `.dsv` on disk and confirm the partner data is stored locally:
 
 ```bash
-python3 -c '
+python3 - /path/to/pokeheartgold.us.dsv <<'PY'
 import struct, sys
-data = open(sys.argv[1], "rb").read()
-off = 47 * 0x1000
-magic, ver, flags = struct.unpack_from("<IHH", data, off)
-room = data[off+8:off+24].split(b"\x00", 1)[0].decode("ascii", "replace")
+
+def crc16_ccitt(buf):
+    crc = 0xFFFF
+    for b in buf:
+        crc ^= b << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if (crc & 0x8000) else (crc << 1) & 0xFFFF
+    return crc
+
+def is_newer_saveno(a, b):
+    if a == 0xFFFFFFFF and b == 0:
+        return False
+    if a == 0 and b == 0xFFFFFFFF:
+        return True
+    return a > b
+
+with open(sys.argv[1], "rb") as f:
+    data = f.read()
+
+SIZE = 0x26D0
+best = None
+for bank, off in ((0, 47 * 0x1000), (1, 0x40000 + 47 * 0x1000)):
+    if len(data) < off + SIZE + 16:
+        print(f"Mirror {bank} (0x{off:05X}): out of range")
+        continue
+    magic, ver, flags = struct.unpack_from("<IHH", data, off)
+    fmagic, saveno, size, idx, crc = struct.unpack_from("<IIIHH", data, off + SIZE)
+    calc = crc16_ccitt(data[off : off + SIZE + 14])
+    ok = (magic == 0x534C5356 and fmagic == 0x20060623 and idx == 6 and size == SIZE and crc == calc)
+    print(f"Mirror {bank} (0x{off:05X}): {'VALID' if ok else 'INVALID'} saveno={saveno} magic=0x{magic:08X} fmagic=0x{fmagic:08X} idx={idx} size=0x{size:X} crc=0x{crc:04X}/0x{calc:04X}")
+    if ok and (best is None or is_newer_saveno(saveno, best[0])):
+        best = (saveno, bank, off, ver)
+
+if not best:
+    sys.exit("No valid SoulLink mirror found.")
+
+saveno, bank, off, ver = best
+room = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
 ltid, ptid = struct.unpack_from("<II", data, off + 0x18)
 lmons, pmons = struct.unpack_from("<HH", data, off + 0x3C)
-fmagic, saveno, size, idx, crc = struct.unpack_from("<IIIHH", data, off + 0x26D0)
-print(f"Magic: 0x{magic:08X} (expected 0x534C5356 = SLSV) | v{ver} | Room: {room!r}")
+print(f"Active mirror: #{bank} (saveno={saveno}, v{ver}) | Room: {room!r}")
 print(f"Local TID: 0x{ltid:08X} ({lmons} mons) | Partner TID: 0x{ptid:08X} ({pmons} mons)")
-print(f"Footer: magic=0x{fmagic:08X} idx={idx} size=0x{size:X} CRC16=0x{crc:04X}")
-' /path/to/pokeheartgold.us.dsv
+PY
 ```
 
 ---

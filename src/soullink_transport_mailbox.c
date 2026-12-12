@@ -69,6 +69,20 @@ void SoulLinkTransport_FlushRx(void) {
     DC_FlushRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
 }
 
+void SoulLinkTransport_BumpSessionGen(void) {
+    u32 nextGen;
+
+    DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
+    nextGen = gSoulLinkMailbox.sessionGen + 1u;
+    if (nextGen == 0u) {
+        nextGen = 1u;
+    }
+    gSoulLinkMailbox.sessionGen = nextGen;
+    gSoulLinkMailbox.txWriteIdx = 0u;
+    gSoulLinkMailbox.rxReadIdx = 0u;
+    DC_FlushRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
+}
+
 void SoulLinkTransport_Poll(
     u32 romFlags,
     u32 localRevision,

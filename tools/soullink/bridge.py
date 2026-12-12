@@ -58,6 +58,7 @@ try:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROOM_CODE_LEN,
         SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
         SoulLinkPacketHeader,
@@ -103,6 +104,7 @@ except ImportError:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROOM_CODE_LEN,
         SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
         SoulLinkPacketHeader,
@@ -660,6 +662,9 @@ class SoulLinkBridge:
         self._tx_lock = asyncio.Lock()
         self._last_session_gen: Optional[int] = None
         self._last_rom_heartbeat: Optional[int] = None
+        self._awaiting_room_handshake: Optional[str] = None
+        self._silent_close_writer: Optional[asyncio.StreamWriter] = None
+        self._fast_reconnect_writer: Optional[asyncio.StreamWriter] = None
 
     @property
     def relay_connected(self) -> bool:
@@ -744,9 +749,40 @@ class SoulLinkBridge:
         self._inspect_frame("RX", frame)
         self._queue_rx_frame(frame, is_status=True)
 
+    def _disconnect_relay_connection(
+        self,
+        *,
+        fast_reconnect: bool = True,
+        suppress_status: bool = True,
+    ) -> None:
+        """Close and abort the active relay TCP connection so `_relay_loop` opens a fresh session."""
+        writer = self._writer
+        self._relay_connected = False
+        self._partner_online = False
+        self._sync_bridge_flags()
+        if writer is not None:
+            if fast_reconnect:
+                self._fast_reconnect_writer = writer
+            if suppress_status:
+                self._silent_close_writer = writer
+            transport = writer.transport
+            try:
+                writer.close()
+            except Exception:
+                pass
+            if transport is not None:
+                try:
+                    transport.abort()
+                except Exception:
+                    pass
+
     def _flush_rx_to_mailbox(self, ring_size: int = SL_MAILBOX_RING_SIZE) -> int:
         """Write pending RX frames into `mailbox.rxBuf`, advancing `rxWriteIdx`."""
-        if not self.backend.is_attached or not self._rx_pending:
+        if (
+            not self.backend.is_attached
+            or not self._rx_pending
+            or self._awaiting_room_handshake is not None
+        ):
             return 0
         written_count = 0
         rx_write = self.backend.read_u32(SL_MB_OFF_RX_WRITE_IDX)
@@ -797,25 +833,23 @@ class SoulLinkBridge:
             hdr.rom_heartbeat,
         )
         self._rx_pending.clear()
+        self._awaiting_room_handshake = None
         self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)
-        if self.room is not None:
+        if self.room:
             self.backend.write_room_code(self.room)
+        else:
+            # Clear any stale roomCode left in the mmap file before publishing
+            # bridgeAckGen so emu_bridge.lua does not overwrite the ROM's save.
+            self.backend.write_bytes(SL_MB_OFF_ROOM_CODE, b"\x00" * SL_ROOM_CODE_LEN)
         self._last_session_gen = hdr.session_gen
         self._last_rom_heartbeat = hdr.rom_heartbeat
-        if self._relay_connected:
-            was_partner_online = self._partner_online
-            self._inject_relay_status(
-                connected_to_relay=1,
-                partner_online=0,
-                peer_count=1,
+        if self._writer is not None or self._relay_connected:
+            logger.info(
+                "Tearing down relay TCP connection on ROM reset (sessionGen=%d)",
+                hdr.session_gen,
             )
-            if was_partner_online:
-                self._inject_relay_status(
-                    connected_to_relay=1,
-                    partner_online=1,
-                    peer_count=2,
-                )
+            self._disconnect_relay_connection(fast_reconnect=True, suppress_status=True)
         else:
             self._sync_bridge_flags()
         self._bridge_heartbeat = (self._bridge_heartbeat + 1) & 0xFFFFFFFF
@@ -854,7 +888,9 @@ class SoulLinkBridge:
 
     async def _drain_tx_from_mailbox(self, ring_size: int = SL_MAILBOX_RING_SIZE) -> int:
         """Read complete frames from `mailbox.txBuf` and forward over TCP."""
-        if not self.backend.is_attached or not self._relay_connected:
+        if not self.backend.is_attached:
+            return 0
+        if not self._relay_connected and self._awaiting_room_handshake is None:
             return 0
 
         tx_write = self.backend.read_u32(SL_MB_OFF_TX_WRITE_IDX)
@@ -862,7 +898,9 @@ class SoulLinkBridge:
         avail = ring_used(tx_write, tx_read, ring_size)
         forwarded = 0
 
-        while avail >= SL_PKT_HEADER_SIZE and self._relay_connected:
+        while avail >= SL_PKT_HEADER_SIZE and (
+            self._relay_connected or self._awaiting_room_handshake is not None
+        ):
             hdr_bytes = self.backend.read_tx_bytes(tx_read, SL_PKT_HEADER_SIZE, ring_size)
             try:
                 header = SoulLinkPacketHeader.unpack(hdr_bytes)
@@ -879,6 +917,38 @@ class SoulLinkBridge:
                 break
 
             frame = self.backend.read_tx_bytes(tx_read, frame_len, ring_size)
+
+            # While awaiting the ROM's acknowledgement of a room switch, discard
+            # stale pre-switch TX frames (including old-room HANDSHAKE/MON_EVENT)
+            # without forwarding them to the relay until a fresh HANDSHAKE for
+            # the target room arrives.
+            fenced_room = self._awaiting_room_handshake
+            if fenced_room is not None:
+                matched_handshake = False
+                if header.pkt_type == SL_PKT_HANDSHAKE:
+                    try:
+                        hs = HandshakePayload.unpack(frame[SL_PKT_HEADER_SIZE:])
+                        if hs.room_code == fenced_room:
+                            matched_handshake = True
+                    except ProtocolError:
+                        pass
+
+                if not matched_handshake:
+                    logger.info(
+                        "Discarding stale pre-room-switch TX frame (type=%d, seq=%d) "
+                        "while awaiting HANDSHAKE for room '%s'",
+                        int(header.pkt_type),
+                        header.seq,
+                        fenced_room,
+                    )
+                    tx_read = advance_ring_idx(tx_read, frame_len, peer_idx=tx_write, ring_size=ring_size)
+                    self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, tx_read)
+                    avail -= frame_len
+                    continue
+
+                if not self._relay_connected:
+                    # Preserve the fresh new-room HANDSHAKE until the relay connects.
+                    break
 
             # If bridge has an explicit --room and ROM sent empty roomCode, fill it in.
             if self.room and header.pkt_type == SL_PKT_HANDSHAKE:
@@ -927,6 +997,13 @@ class SoulLinkBridge:
                 )
                 break
 
+            if fenced_room is not None and self._awaiting_room_handshake == fenced_room:
+                logger.info(
+                    "ROM acknowledged room switch with HANDSHAKE for '%s'; lifting TX/RX fence",
+                    fenced_room,
+                )
+                self._awaiting_room_handshake = None
+
             tx_read = advance_ring_idx(tx_read, frame_len, peer_idx=tx_write, ring_size=ring_size)
             self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, tx_read)
             avail -= frame_len
@@ -952,16 +1029,17 @@ class SoulLinkBridge:
                 and self.room != hdr.room_code
             ):
                 logger.info(
-                    "Room changed on attach ('%s' -> '%s'); discarding unread RX frames",
+                    "Room changed on attach ('%s' -> '%s'); fencing TX/RX until ROM handshakes new room",
                     hdr.room_code,
                     self.room,
                 )
                 self._rx_pending.clear()
-                rx_read = self.backend.read_u32(SL_MB_OFF_RX_READ_IDX)
-                self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, rx_read)
+                self._awaiting_room_handshake = self.room
+                if self._writer is not None or self._relay_connected:
+                    self._disconnect_relay_connection(fast_reconnect=True, suppress_status=True)
             self._last_session_gen = hdr.session_gen
             self._last_rom_heartbeat = hdr.rom_heartbeat
-            if self.room is not None:
+            if self.room:
                 self.backend.write_room_code(self.room)
             self._sync_bridge_flags()
             # Tick heartbeat immediately so ROM sees bridge presence right away.
@@ -1023,7 +1101,7 @@ class SoulLinkBridge:
                     self._last_rom_heartbeat = hdr.rom_heartbeat
 
                 # Keep roomCode updated if configured and empty in mailbox.
-                if self.room is not None and not hdr.room_code:
+                if self.room and not hdr.room_code:
                     self.backend.write_room_code(self.room)
 
                 # Tick bridgeHeartbeat and refresh bridgeFlags.
@@ -1033,7 +1111,10 @@ class SoulLinkBridge:
 
                 # Flush inbound frames to ROM and drain outbound frames to relay.
                 self._flush_rx_to_mailbox(hdr.ring_size)
+                was_awaiting_room = self._awaiting_room_handshake is not None
                 await self._drain_tx_from_mailbox(hdr.ring_size)
+                if was_awaiting_room and self._awaiting_room_handshake is None:
+                    self._flush_rx_to_mailbox(hdr.ring_size)
             except (OSError, RuntimeError, ProtocolError) as exc:
                 logger.warning("Mailbox I/O error (%s); detaching to rescan", exc)
                 self.backend.detach()
@@ -1091,6 +1172,12 @@ class SoulLinkBridge:
                     if result is None:
                         logger.info("Relay closed TCP connection")
                         break
+                    if (
+                        not self._relay_connected
+                        or self._writer is not writer
+                        or self._stop_event.is_set()
+                    ):
+                        break
                     header, payload_bytes, raw_frame = result
 
                     if header.pkt_type == SL_PKT_RELAY_STATUS:
@@ -1109,6 +1196,12 @@ class SoulLinkBridge:
             except (ConnectionError, OSError, asyncio.TimeoutError, ProtocolError) as exc:
                 logger.warning("Relay connection error: %s", exc)
             finally:
+                is_silent = writer is not None and self._silent_close_writer is writer
+                if is_silent:
+                    self._silent_close_writer = None
+                is_fast_reconnect = writer is not None and self._fast_reconnect_writer is writer
+                if is_fast_reconnect:
+                    self._fast_reconnect_writer = None
                 was_connected = connected_this_attempt or self._relay_connected
                 self._reader = None
                 self._writer = None
@@ -1126,7 +1219,7 @@ class SoulLinkBridge:
                     except Exception:
                         pass
                 self._rx_pending.clear()
-                if was_connected:
+                if was_connected and not is_silent:
                     self._inject_relay_status(connected_to_relay=0, partner_online=0, peer_count=0)
                 else:
                     self._relay_connected = False
@@ -1135,6 +1228,10 @@ class SoulLinkBridge:
 
             if self._stop_event.is_set():
                 break
+
+            if is_fast_reconnect:
+                backoff = self.reconnect_base
+                continue
 
             logger.info("Reconnecting to relay in %.2fs...", backoff)
             try:
@@ -1177,6 +1274,9 @@ class SoulLinkBridge:
         else:
             self._relay_connected = False
             self._partner_online = False
+        self._awaiting_room_handshake = None
+        self._silent_close_writer = None
+        self._fast_reconnect_writer = None
         self.backend.detach()
 
     async def __aenter__(self) -> SoulLinkBridge:

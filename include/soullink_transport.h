@@ -59,6 +59,7 @@ extern SoulLinkMailbox gSoulLinkMailbox;
 
 void SoulLinkTransport_Init(void);
 void SoulLinkTransport_FlushRx(void);
+void SoulLinkTransport_BumpSessionGen(void);
 void SoulLinkTransport_Poll(
     u32 romFlags,
     u32 localRevision,
