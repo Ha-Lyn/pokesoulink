@@ -7009,7 +7009,9 @@ static void Task_GetPokemon(SysTask *task, void *inData) {
                 break;
             }
             if (Party_AddMon(party, mon) == TRUE) {
-                SoulLink_OnMonCaught(SaveData_Get(), mon, FALSE);
+                int partyCount = Party_GetCount(party);
+                u8 caughtSlot = (partyCount > 0) ? (u8)(partyCount - 1) : 0xFFu;
+                SoulLink_OnMonCaught(SaveData_Get(), mon, FALSE, caughtSlot);
                 if (data->state == STATE_GET_POKEMON_STORE_MON_NO_NAMING_SCREEN) {
                     PaletteBlink_SetState(BattleSystem_GetMessageIcon(data->battleSystem), 1);
                     PaletteData_BeginPaletteFade(paletteData, 0xF, 0xFFFF, 1, 0, 0x10, RGB_BLACK);
@@ -7032,7 +7034,7 @@ static void Task_GetPokemon(SysTask *task, void *inData) {
                 BattleSystem_SetPokedexCaught(data->battleSystem, battlerId);
             }
             PCStorage_PlaceMonInBoxFirstEmptySlot(pcStorage, emptyBox, Mon_GetBoxMon(mon));
-            SoulLink_OnMonCaught(SaveData_Get(), mon, TRUE);
+            SoulLink_OnMonCaught(SaveData_Get(), mon, TRUE, 0xFFu);
             if (data->state == STATE_GET_POKEMON_STORE_MON_NO_NAMING_SCREEN) {
                 BattleMessage msg;
                 if (activeBox == emptyBox) {

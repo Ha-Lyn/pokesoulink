@@ -57,7 +57,7 @@ Por baixo dos panos:
 
 ## Passo 1 — Subir o Mini Relay TCP
 
-Escolha **uma máquina acessível pelos dois PCs** (pode ser o próprio PC A na mesma LAN, uma rede privada como **Tailscale** / **ZeroTier**, ou uma VPS pública) e execute:
+Escolha **uma máquina acessível pelos dois PCs** (preferencialmente na mesma LAN ou em uma rede privada como **Tailscale** / **ZeroTier**; se usar uma VPS, restrinja o acesso por IP ou túnel SSH) e execute:
 
 ```bash
 python3 tools/soullink/relay_server.py --host 0.0.0.0 --port 43383
@@ -72,10 +72,10 @@ Opções disponíveis:
 | `--max-room-size` | `2` | Máximo de jogadores simultâneos por sala |
 | `-v` / `--verbose` | desligado | Logs detalhados de conexões, salas e pacotes |
 
-> **Dica de rede:**
+> **Segurança e dica de rede:** O mini relay **não possui autenticação embutida** — **não** exponha a porta `43383` abertamente para toda a internet (evite regras globais como `ufw allow 43383/tcp`).
 > - **Mesma rede local (LAN):** use o IP local da máquina do relay (ex.: `192.168.1.50:43383`).
-> - **Internet sem abrir porta no roteador:** coloque PC A e PC B na mesma rede **Tailscale** ou **ZeroTier** e use o IP virtual do host do relay.
-> - **VPS pública:** libere TCP na porta `43383` no firewall (`ufw allow 43383/tcp`).
+> - **Internet sem abrir porta no roteador (recomendado):** coloque PC A e PC B na mesma rede privada **Tailscale** ou **ZeroTier** e use o IP virtual do host do relay.
+> - **VPS (acesso restrito):** se hospedar em uma VPS, libere a porta apenas para os IPs dos dois jogadores (`ufw allow from <PLAYER_IP> to any port 43383 proto tcp`), ou rode o relay apenas em loopback (`--host 127.0.0.1`) e encaminhe a porta via túnel SSH em cada PC (`ssh -L 43383:127.0.0.1:43383 user@vps`, apontando o `--relay` para `127.0.0.1:43383`).
 
 ---
 

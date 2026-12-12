@@ -167,12 +167,13 @@ u32 SoulLinkSave_sizeof(void);
 void SoulLinkSave_Init(SoulLinkSaveData *data);
 
 void SoulLink_Init(SaveData *saveData);
+void SoulLink_OnNewGame(void);
 void SoulLink_OnSaveLoaded(SaveData *saveData);
 void SoulLink_OnSaveWritten(SaveData *saveData);
 BOOL SoulLink_FlushSave(SaveData *saveData);
 void SoulLink_FrameUpdate(SaveData *saveData);
 
-void SoulLink_OnMonCaught(SaveData *saveData, Pokemon *mon, BOOL sentToBox);
+void SoulLink_OnMonCaught(SaveData *saveData, Pokemon *mon, BOOL sentToBox, u8 partySlot);
 void SoulLink_OnBattleMonFainted(SaveData *saveData, Pokemon *battleMon);
 void SoulLink_OnMonReleased(SaveData *saveData, BoxPokemon *boxMon);
 void SoulLink_OnMonMovedPC(SaveData *saveData, BoxPokemon *boxMon, BOOL toParty, u8 boxIdx, u8 slotIdx);

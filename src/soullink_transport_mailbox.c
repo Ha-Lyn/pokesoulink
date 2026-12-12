@@ -4,6 +4,7 @@
 
 typedef char sl_assert_mailbox_size[(sizeof(SoulLinkMailbox) == 0x2060) ? 1 : -1];
 typedef char sl_assert_mailbox_session_gen_off[(offsetof(SoulLinkMailbox, sessionGen) == 0x0054) ? 1 : -1];
+typedef char sl_assert_mailbox_bridge_ack_gen_off[(offsetof(SoulLinkMailbox, bridgeAckGen) == 0x0058) ? 1 : -1];
 typedef char sl_assert_mailbox_tx_off[(offsetof(SoulLinkMailbox, txBuf) == 0x0060) ? 1 : -1];
 typedef char sl_assert_mailbox_rx_off[(offsetof(SoulLinkMailbox, rxBuf) == 0x1060) ? 1 : -1];
 typedef char sl_assert_mailbox_ring_pow2[((SOULLINK_RING_SIZE & (SOULLINK_RING_SIZE - 1u)) == 0u) ? 1 : -1];
@@ -60,6 +61,12 @@ void SoulLinkTransport_Init(void) {
     gSoulLinkMailbox.ringSize = SOULLINK_RING_SIZE;
     gSoulLinkMailbox.sessionGen = ((u32)OS_GetTick() ^ 0xA55A1337u) | 1u;
     DC_FlushRange(&gSoulLinkMailbox, sizeof(gSoulLinkMailbox));
+}
+
+void SoulLinkTransport_FlushRx(void) {
+    DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
+    gSoulLinkMailbox.rxReadIdx = gSoulLinkMailbox.rxWriteIdx & SOULLINK_RING_MASK;
+    DC_FlushRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
 }
 
 void SoulLinkTransport_Poll(

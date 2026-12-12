@@ -137,7 +137,7 @@ SL_MAILBOX_SIGNATURE = b"SLMBOX01"
 SL_MAILBOX_VERSION = 1
 SL_MAILBOX_RING_SIZE = 4096
 
-SL_MAILBOX_HEADER_FMT = "<IIHHIIII16sIIIIIIIIHHII2I"
+SL_MAILBOX_HEADER_FMT = "<IIHHIIII16sIIIIIIIIHHIIII"
 SL_MAILBOX_HEADER_SIZE = struct.calcsize(SL_MAILBOX_HEADER_FMT)  # 0x0060 (96 bytes)
 SL_MAILBOX_TX_OFFSET = 0x0060
 SL_MAILBOX_RX_OFFSET = 0x1060
@@ -165,7 +165,8 @@ SL_MB_OFF_LOCAL_MON_COUNT = 0x004C
 SL_MB_OFF_PARTNER_MON_COUNT = 0x004E
 SL_MB_OFF_PARTNER_STATE_PTR = 0x0050
 SL_MB_OFF_SESSION_GEN = 0x0054
-SL_MB_OFF_RESERVED = 0x0058
+SL_MB_OFF_BRIDGE_ACK_GEN = 0x0058
+SL_MB_OFF_RESERVED = 0x005C
 SL_MB_OFF_TX_BUF = SL_MAILBOX_TX_OFFSET
 SL_MB_OFF_RX_BUF = SL_MAILBOX_RX_OFFSET
 
@@ -748,7 +749,8 @@ class MailboxHeader:
     partner_mon_count: int = 0
     partner_state_ptr: int = 0
     session_gen: int = 0
-    reserved: tuple[int, int] = (0, 0)
+    bridge_ack_gen: int = 0
+    reserved: int = 0
 
     def pack(self) -> bytes:
         return struct.pack(
@@ -774,8 +776,8 @@ class MailboxHeader:
             self.partner_mon_count & 0xFFFF,
             self.partner_state_ptr & 0xFFFFFFFF,
             self.session_gen & 0xFFFFFFFF,
-            self.reserved[0] & 0xFFFFFFFF,
-            self.reserved[1] & 0xFFFFFFFF,
+            self.bridge_ack_gen & 0xFFFFFFFF,
+            self.reserved & 0xFFFFFFFF,
         )
 
     @classmethod
@@ -807,7 +809,8 @@ class MailboxHeader:
             partner_mon_count=vals[18],
             partner_state_ptr=vals[19],
             session_gen=vals[20],
-            reserved=(vals[21], vals[22]),
+            bridge_ack_gen=vals[21],
+            reserved=vals[22],
         )
 
     def is_valid(self) -> bool:

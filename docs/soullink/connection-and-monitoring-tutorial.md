@@ -57,7 +57,7 @@ Under the hood:
 
 ## Step 1 — Start the TCP Mini Relay
 
-Pick **one machine reachable by both PCs** (PC A on the same LAN, a mesh VPN like **Tailscale** / **ZeroTier**, or a VPS) and run:
+Pick **one machine reachable by both PCs** (prefer the same LAN or a private mesh VPN like **Tailscale** / **ZeroTier**; if hosted on a VPS, restrict access by player IP or an SSH tunnel) and run:
 
 ```bash
 python3 tools/soullink/relay_server.py --host 0.0.0.0 --port 43383
@@ -72,10 +72,10 @@ Available flags:
 | `--max-room-size` | `2` | Maximum simultaneous peers per room |
 | `-v` / `--verbose` | off | Verbose logging of connections, rooms, and packets |
 
-> **Networking tips:**
+> **Security & networking tips:** The mini relay has **no built-in authentication** — do **not** expose TCP port `43383` openly to the public internet (avoid wide-open rules like `ufw allow 43383/tcp`).
 > - **Same LAN:** use the relay host's local IP (e.g. `192.168.1.50:43383`).
-> - **Over the internet without port forwarding:** connect PC A and PC B on **Tailscale** or **ZeroTier** and use the relay host's virtual IP.
-> - **Public VPS:** allow inbound TCP port `43383` in your firewall (`ufw allow 43383/tcp`).
+> - **Over the internet without port forwarding (recommended):** connect PC A and PC B on a private **Tailscale** or **ZeroTier** mesh VPN and use the relay host's virtual IP.
+> - **VPS (restricted access):** if hosting on a VPS, restrict firewall rules strictly to the two players' IPs (`ufw allow from <PLAYER_IP> to any port 43383 proto tcp`), or bind the relay to loopback (`--host 127.0.0.1`) and forward over an SSH tunnel on each PC (`ssh -L 43383:127.0.0.1:43383 user@vps`, then pass `--relay 127.0.0.1:43383`).
 
 ---
 

@@ -45,6 +45,7 @@ try:
         SL_MAILBOX_SIGNATURE,
         SL_MAILBOX_TOTAL_SIZE,
         SL_MAILBOX_TX_OFFSET,
+        SL_MB_OFF_BRIDGE_ACK_GEN,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
         SL_MB_OFF_ROM_HEARTBEAT,
@@ -89,6 +90,7 @@ except ImportError:
         SL_MAILBOX_SIGNATURE,
         SL_MAILBOX_TOTAL_SIZE,
         SL_MAILBOX_TX_OFFSET,
+        SL_MB_OFF_BRIDGE_ACK_GEN,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
         SL_MB_OFF_ROM_HEARTBEAT,
@@ -768,31 +770,37 @@ class SoulLinkBridge:
             return False
         return (prev_hb - curr_hb) < 0x80000000
 
-    def _detect_rom_reset(self, session_gen: int, rom_heartbeat: int) -> bool:
+    def _detect_rom_reset(self, hdr: MailboxHeader) -> bool:
+        if hdr.session_gen != 0 and hdr.bridge_ack_gen != hdr.session_gen:
+            return True
         if (
-            session_gen != 0
+            hdr.session_gen != 0
             and self._last_session_gen is not None
-            and session_gen != self._last_session_gen
+            and hdr.session_gen != self._last_session_gen
         ):
             return True
         if (
             self._last_rom_heartbeat is not None
-            and self._heartbeat_regressed(self._last_rom_heartbeat, rom_heartbeat)
+            and self._heartbeat_regressed(self._last_rom_heartbeat, hdr.rom_heartbeat)
         ):
             return True
         return False
 
     def _handle_rom_reset(self, hdr: MailboxHeader) -> None:
         logger.info(
-            "ROM reset detected (sessionGen %s -> %d, romHeartbeat %s -> %d); resetting mailbox indices",
+            "ROM reset/new session detected (sessionGen %s -> %d, bridgeAckGen=%d, "
+            "romHeartbeat %s -> %d); resetting mailbox indices",
             self._last_session_gen,
             hdr.session_gen,
+            hdr.bridge_ack_gen,
             self._last_rom_heartbeat,
             hdr.rom_heartbeat,
         )
         self._rx_pending.clear()
         self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)
+        if self.room is not None:
+            self.backend.write_room_code(self.room)
         self._last_session_gen = hdr.session_gen
         self._last_rom_heartbeat = hdr.rom_heartbeat
         if self._relay_connected:
@@ -808,6 +816,15 @@ class SoulLinkBridge:
                     partner_online=1,
                     peer_count=2,
                 )
+        else:
+            self._sync_bridge_flags()
+        self._bridge_heartbeat = (self._bridge_heartbeat + 1) & 0xFFFFFFFF
+        self.backend.write_u32(SL_MB_OFF_BRIDGE_HEARTBEAT, self._bridge_heartbeat)
+        if hdr.session_gen != 0:
+            # Publish bridgeAckGen LAST so emu_bridge.lua releases its reset barrier
+            # only after txReadIdx, rxWriteIdx, roomCode, bridgeFlags, and
+            # bridgeHeartbeat are all consistent for this sessionGen.
+            self.backend.write_u32(SL_MB_OFF_BRIDGE_ACK_GEN, hdr.session_gen)
 
     async def _send_tcp_frame(self, frame: bytes) -> bool:
         async with self._tx_lock:
@@ -924,18 +941,32 @@ class SoulLinkBridge:
         if not hdr.is_valid():
             raise ProtocolError("Mailbox header became invalid during attach initialization")
         reset_handled = False
-        if self._detect_rom_reset(hdr.session_gen, hdr.rom_heartbeat):
+        if self._detect_rom_reset(hdr):
             self._handle_rom_reset(hdr)
             reset_handled = True
         else:
+            if (
+                hdr.bridge_ack_gen == hdr.session_gen
+                and self.room
+                and hdr.room_code
+                and self.room != hdr.room_code
+            ):
+                logger.info(
+                    "Room changed on attach ('%s' -> '%s'); discarding unread RX frames",
+                    hdr.room_code,
+                    self.room,
+                )
+                self._rx_pending.clear()
+                rx_read = self.backend.read_u32(SL_MB_OFF_RX_READ_IDX)
+                self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, rx_read)
             self._last_session_gen = hdr.session_gen
             self._last_rom_heartbeat = hdr.rom_heartbeat
-        if self.room is not None:
-            self.backend.write_room_code(self.room)
-        self._sync_bridge_flags()
-        # Tick heartbeat immediately so ROM sees bridge presence right away.
-        self._bridge_heartbeat = (self._bridge_heartbeat + 1) & 0xFFFFFFFF
-        self.backend.write_u32(SL_MB_OFF_BRIDGE_HEARTBEAT, self._bridge_heartbeat)
+            if self.room is not None:
+                self.backend.write_room_code(self.room)
+            self._sync_bridge_flags()
+            # Tick heartbeat immediately so ROM sees bridge presence right away.
+            self._bridge_heartbeat = (self._bridge_heartbeat + 1) & 0xFFFFFFFF
+            self.backend.write_u32(SL_MB_OFF_BRIDGE_HEARTBEAT, self._bridge_heartbeat)
         return reset_handled
 
     async def _mailbox_loop(self) -> None:
@@ -985,7 +1016,7 @@ class SoulLinkBridge:
                     await asyncio.sleep(0.1)
                     continue
 
-                if self._detect_rom_reset(hdr.session_gen, hdr.rom_heartbeat):
+                if self._detect_rom_reset(hdr):
                     self._handle_rom_reset(hdr)
                 else:
                     self._last_session_gen = hdr.session_gen

@@ -127,13 +127,26 @@ class RelayClient:
         if self.closed and not abort:
             return
         self.closed = True
-        if abort and self.writer_task is not None and not self.writer_task.done():
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        if (
+            abort
+            and self.writer_task is not None
+            and self.writer_task is not current_task
+            and not self.writer_task.done()
+        ):
             self.writer_task.cancel()
-        else:
+        elif not abort:
             try:
                 self.send_queue.put_nowait(None)
             except asyncio.QueueFull:
-                if self.writer_task is not None and not self.writer_task.done():
+                if (
+                    self.writer_task is not None
+                    and self.writer_task is not current_task
+                    and not self.writer_task.done()
+                ):
                     self.writer_task.cancel()
         try:
             self.writer.close()
@@ -284,6 +297,7 @@ class SoulLinkRelayServer:
         task.add_done_callback(self._client_tasks.discard)
 
     async def _writer_loop(self, client: RelayClient) -> None:
+        abort_transport = False
         try:
             while True:
                 frame = await client.send_queue.get()
@@ -291,14 +305,19 @@ class SoulLinkRelayServer:
                     break
                 client.writer.write(frame)
                 await asyncio.wait_for(client.writer.drain(), timeout=self.write_timeout)
-        except (asyncio.CancelledError, ConnectionError, OSError, asyncio.TimeoutError):
+        except (asyncio.TimeoutError, ConnectionError, OSError):
+            abort_transport = True
+        except asyncio.CancelledError:
             pass
         finally:
-            client.closed = True
-            try:
-                client.writer.close()
-            except Exception:
-                pass
+            if abort_transport:
+                client.request_close(abort=True)
+            else:
+                client.closed = True
+                try:
+                    client.writer.close()
+                except Exception:
+                    pass
 
     def _broadcast_room_status(self, room_code: str) -> None:
         peers = self._rooms.get(room_code, [])
@@ -355,6 +374,7 @@ class SoulLinkRelayServer:
                 )
                 stale.replaced = True
                 peers.remove(stale)
+                stale.room_code = None
                 stale.request_close()
                 replaced_stale = True
 
@@ -471,9 +491,9 @@ class SoulLinkRelayServer:
         logger.debug("Client #%d connected from %s", cid, peer_addr)
 
         try:
-            while not client.closed:
+            while not client.closed and not client.replaced:
                 result = await read_framed_packet(reader)
-                if result is None:
+                if result is None or client.closed or client.replaced:
                     break
                 header, payload_bytes, raw_frame = result
 
