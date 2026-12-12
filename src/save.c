@@ -10,6 +10,7 @@
 #include "save_misc_data.h"
 #include "system.h"
 #include "friend_roster.h"
+#include "soullink.h"
 
 static BOOL saveWritten;
 static SaveData *sSaveDataPtr;
@@ -108,6 +109,7 @@ SaveData *SaveData_New(void) {
         } else if (err2 == 2) {
             ret->statusFlags |= 0x10;
         }
+        SoulLink_OnSaveLoaded(ret);
         break;
     case LOAD_STATUS_TOTAL_FAIL:
         ret->statusFlags |= 2;
@@ -168,6 +170,7 @@ BOOL SaveData_TryLoadOnContinue(SaveData *saveData) {
         saveData->isNewGame = FALSE;
         Save_CheckFrontierData(saveData, &err1, &err2);
         Save_ResetPCBoxModifiedFlags(saveData);
+        SoulLink_OnSaveLoaded(saveData);
         return TRUE;
     }
     return FALSE;
@@ -688,6 +691,9 @@ static void Save_WriteManFinish(SaveData *saveData, struct AsyncWriteManager *wr
         saveData->isNewGame = FALSE;
     }
     Sys_ClearSleepDisableFlag(1);
+    if (status != WRITE_STATUS_TOTAL_FAIL) {
+        SoulLink_OnSaveWritten(saveData);
+    }
 }
 
 static void CancelAsyncSave(SaveData *saveData, struct AsyncWriteManager *writeMan) {
@@ -824,7 +830,7 @@ void Save_WipeExtraChunks(SaveData *saveData) {
     }
 
     for (i = 0; i < gNumExtraSaveChunkHeaders; i++) {
-        if (chunkHeaders[i].id != 0) {
+        if (chunkHeaders[i].id != 0 && chunkHeaders[i].id != SOULLINK_EXTRA_SAVE_CHUNK_ID) {
             data = ReadExtraSaveChunk(saveData, HEAP_ID_3, chunkHeaders[i].id, &status);
             GF_ASSERT(data != NULL);
             MI_CpuClear8(data, chunkHeaders[i].sizeFunc());

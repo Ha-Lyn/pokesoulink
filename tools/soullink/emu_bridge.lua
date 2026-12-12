@@ -1,0 +1,358 @@
+--[[
+PokeSoulLink Emulator Lua Adapter (BizHawk & DeSmuME)
+=====================================================
+Sincroniza a RAM Mailbox ARM9 (`SoulLinkMailbox`, 0x2060 = 8288 bytes) do
+emulador Nintendo DS com um arquivo compartilhado usado por:
+
+    python3 tools/soullink/bridge.py --backend mmap --file <MAILBOX_PATH> --relay <HOST:PORT> --room <SALA>
+
+Variavel de ambiente opcional:
+    SOULLINK_MAILBOX_FILE  -> caminho do arquivo compartilhado
+                              (padrao: /tmp/pokesoullink_mailbox.bin no Linux/macOS
+                               ou pokesoullink_mailbox.bin no Windows)
+]]
+
+-- ---------------------------------------------------------------------------
+-- Configuracao & Constantes (espelham tools/soullink/protocol.py e a ROM)
+-- ---------------------------------------------------------------------------
+
+local DEFAULT_PATH = (package.config:sub(1, 1) == "\\")
+    and "pokesoullink_mailbox.bin"
+    or "/tmp/pokesoullink_mailbox.bin"
+
+local MAILBOX_PATH = os.getenv("SOULLINK_MAILBOX_FILE") or DEFAULT_PATH
+
+local SL_MAGIC0          = 0x424D4C53 -- "SLMB"
+local SL_MAGIC1          = 0x3130584F -- "OX01"
+local SL_VERSION         = 1
+local SL_RING_SIZE       = 4096
+local SL_MAILBOX_SIZE    = 0x2060     -- 8288 bytes
+local SL_TX_OFFSET       = 0x0060
+local SL_RX_OFFSET       = 0x1060
+
+-- Offsets exatos do cabecalho SoulLinkMailbox
+local OFF_MAGIC0           = 0x0000
+local OFF_MAGIC1           = 0x0004
+local OFF_VERSION          = 0x0008
+local OFF_RING_SIZE        = 0x000A
+local OFF_ROM_HEARTBEAT    = 0x000C
+local OFF_BRIDGE_HEARTBEAT = 0x0010
+local OFF_BRIDGE_FLAGS     = 0x0014
+local OFF_ROM_FLAGS        = 0x0018
+local OFF_ROOM_CODE        = 0x001C
+local OFF_TX_WRITE_IDX     = 0x002C
+local OFF_TX_READ_IDX      = 0x0030
+local OFF_RX_WRITE_IDX     = 0x0034
+local OFF_RX_READ_IDX      = 0x0038
+local OFF_LOCAL_REVISION   = 0x003C
+local OFF_HEADER_END       = 0x0060
+
+local ARM9_RAM_START     = 0x02000000
+local ARM9_RAM_SIZE      = 0x00400000 -- 4 MiB Main RAM
+local SCAN_INTERVAL_FRM  = 60         -- re-scan a cada ~1s enquanto aguarda ROM
+
+-- ---------------------------------------------------------------------------
+-- Camada de abstracao de memoria (BizHawk vs DeSmuME)
+-- ---------------------------------------------------------------------------
+
+local IS_BIZHAWK = (memory ~= nil and memory.read_u32_le ~= nil)
+local RAM_BASE = IS_BIZHAWK and 0x00000000 or ARM9_RAM_START
+
+if IS_BIZHAWK and memory.usememorydomain then
+    pcall(memory.usememorydomain, "Main RAM")
+end
+
+local function log_msg(msg)
+    local text = "[SoulLink Lua] " .. msg
+    if console and console.log then
+        console.log(text)
+    else
+        print(text)
+    end
+end
+
+local function mem_read_u8(addr)
+    if IS_BIZHAWK then
+        return memory.read_u8(addr)
+    end
+    return memory.readbyteunsigned(addr)
+end
+
+local function mem_write_u8(addr, val)
+    if IS_BIZHAWK then
+        memory.write_u8(addr, val)
+    else
+        memory.writebyte(addr, val)
+    end
+end
+
+local function mem_read_u16(addr)
+    if IS_BIZHAWK then
+        return memory.read_u16_le(addr)
+    end
+    return memory.readwordunsigned(addr)
+end
+
+local function mem_read_u32(addr)
+    if IS_BIZHAWK then
+        return memory.read_u32_le(addr)
+    end
+    return memory.readdwordunsigned(addr)
+end
+
+local function mem_write_u32(addr, val)
+    if IS_BIZHAWK then
+        memory.write_u32_le(addr, val)
+    else
+        memory.writedword(addr, val)
+    end
+end
+
+local function mem_read_bytes(addr, len)
+    if len <= 0 then
+        return ""
+    end
+    if IS_BIZHAWK and memory.read_bytes_as_array then
+        local arr = memory.read_bytes_as_array(addr, len)
+        local chars = {}
+        for i = 1, #arr do
+            chars[i] = string.char(arr[i])
+        end
+        return table.concat(chars)
+    end
+    local chars = {}
+    for i = 0, len - 1 do
+        chars[i + 1] = string.char(mem_read_u8(addr + i))
+    end
+    return table.concat(chars)
+end
+
+local function mem_write_bytes(addr, data)
+    local len = #data
+    if len <= 0 then
+        return
+    end
+    if IS_BIZHAWK and memory.write_bytes_as_array then
+        local arr = {}
+        for i = 1, len do
+            arr[i] = string.byte(data, i)
+        end
+        memory.write_bytes_as_array(addr, arr)
+        return
+    end
+    for i = 1, len do
+        mem_write_u8(addr + i - 1, string.byte(data, i))
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Utilitarios Little-Endian & Arquivo Compartilhado
+-- ---------------------------------------------------------------------------
+
+local function unpack_u32_le(s, pos)
+    pos = pos or 1
+    local b1, b2, b3, b4 = string.byte(s, pos, pos + 3)
+    if not b4 then
+        return 0
+    end
+    return b1 + b2 * 256 + b3 * 65536 + b4 * 16777216
+end
+
+local function pack_u32_le(v)
+    v = math.floor(v) % 4294967296
+    local b1 = v % 256
+    v = math.floor(v / 256)
+    local b2 = v % 256
+    v = math.floor(v / 256)
+    local b3 = v % 256
+    v = math.floor(v / 256)
+    local b4 = v % 256
+    return string.char(b1, b2, b3, b4)
+end
+
+local function open_or_create_mailbox_file(path)
+    local f = io.open(path, "r+b")
+    if not f then
+        f = io.open(path, "w+b")
+        if not f then
+            error("Nao foi possivel abrir/criar arquivo de mailbox: " .. path)
+        end
+    end
+    local size = f:seek("end")
+    if size < SL_MAILBOX_SIZE then
+        f:seek("set", 0)
+        f:write(string.rep("\0", SL_MAILBOX_SIZE))
+        f:flush()
+    end
+    return f
+end
+
+local function file_read(f, offset, len)
+    f:seek("set", offset)
+    return f:read(len) or ""
+end
+
+local function file_write(f, offset, data)
+    f:seek("set", offset)
+    f:write(data)
+end
+
+-- ---------------------------------------------------------------------------
+-- Scan da RAM Mailbox ARM9
+-- ---------------------------------------------------------------------------
+
+local function is_valid_mailbox_at(addr)
+    if mem_read_u32(addr + OFF_MAGIC0) ~= SL_MAGIC0 then
+        return false
+    end
+    if mem_read_u32(addr + OFF_MAGIC1) ~= SL_MAGIC1 then
+        return false
+    end
+    if mem_read_u16(addr + OFF_VERSION) ~= SL_VERSION then
+        return false
+    end
+    if mem_read_u16(addr + OFF_RING_SIZE) ~= SL_RING_SIZE then
+        return false
+    end
+    return true
+end
+
+local function scan_for_mailbox()
+    local limit = RAM_BASE + ARM9_RAM_SIZE - SL_MAILBOX_SIZE
+    for addr = RAM_BASE, limit, 4 do
+        if mem_read_u32(addr) == SL_MAGIC0 then
+            if is_valid_mailbox_at(addr) then
+                return addr
+            end
+        end
+    end
+    return nil
+end
+
+-- ---------------------------------------------------------------------------
+-- Sincronizacao por Ring Buffer (sem condicao de corrida)
+-- ---------------------------------------------------------------------------
+
+local function ring_delta(new_idx, old_idx, ring_size)
+    local diff = (new_idx - old_idx) % 4294967296
+    if diff == ring_size then
+        return ring_size
+    end
+    return diff % ring_size
+end
+
+local function copy_tx_rom_to_file(f, mailbox_addr, old_idx, new_idx)
+    local count = ring_delta(new_idx, old_idx, SL_RING_SIZE)
+    if count <= 0 then
+        return
+    end
+    local start = old_idx % SL_RING_SIZE
+    local first_len = math.min(count, SL_RING_SIZE - start)
+    local second_len = count - first_len
+
+    local chunk1 = mem_read_bytes(mailbox_addr + SL_TX_OFFSET + start, first_len)
+    file_write(f, SL_TX_OFFSET + start, chunk1)
+
+    if second_len > 0 then
+        local chunk2 = mem_read_bytes(mailbox_addr + SL_TX_OFFSET, second_len)
+        file_write(f, SL_TX_OFFSET, chunk2)
+    end
+end
+
+local function copy_rx_file_to_rom(f, mailbox_addr, old_idx, new_idx)
+    local count = ring_delta(new_idx, old_idx, SL_RING_SIZE)
+    if count <= 0 then
+        return
+    end
+    local start = old_idx % SL_RING_SIZE
+    local first_len = math.min(count, SL_RING_SIZE - start)
+    local second_len = count - first_len
+
+    local chunk1 = file_read(f, SL_RX_OFFSET + start, first_len)
+    mem_write_bytes(mailbox_addr + SL_RX_OFFSET + start, chunk1)
+
+    if second_len > 0 then
+        local chunk2 = file_read(f, SL_RX_OFFSET, second_len)
+        mem_write_bytes(mailbox_addr + SL_RX_OFFSET, chunk2)
+    end
+end
+
+-- ---------------------------------------------------------------------------
+-- Loop Principal
+-- ---------------------------------------------------------------------------
+
+local mb_file = open_or_create_mailbox_file(MAILBOX_PATH)
+local mailbox_addr = nil
+local last_tx_write = 0
+local last_rx_write = 0
+local frame_counter = 0
+
+log_msg("Iniciado (" .. (IS_BIZHAWK and "BizHawk" or "DeSmuME") .. ") -> " .. MAILBOX_PATH)
+log_msg("Aguardando ROM inicializar SoulLinkMailbox ('SLMBOX01') na Main RAM...")
+
+while true do
+    frame_counter = frame_counter + 1
+
+    if mailbox_addr == nil then
+        if frame_counter % SCAN_INTERVAL_FRM == 1 then
+            mailbox_addr = scan_for_mailbox()
+            if mailbox_addr ~= nil then
+                log_msg(string.format("Mailbox encontrada em 0x%08X!", mailbox_addr))
+                -- Sincroniza estado inicial da ROM para o arquivo compartilhado
+                local full_hdr = mem_read_bytes(mailbox_addr, OFF_HEADER_END)
+                file_write(mb_file, 0, full_hdr)
+                local tx_all = mem_read_bytes(mailbox_addr + SL_TX_OFFSET, SL_RING_SIZE)
+                file_write(mb_file, SL_TX_OFFSET, tx_all)
+                last_tx_write = mem_read_u32(mailbox_addr + OFF_TX_WRITE_IDX)
+                last_rx_write = mem_read_u32(mailbox_addr + OFF_RX_WRITE_IDX)
+                mb_file:flush()
+            end
+        end
+    else
+        if not is_valid_mailbox_at(mailbox_addr) then
+            log_msg("Assinatura da mailbox perdida (reset da ROM?); voltando para scan...")
+            mailbox_addr = nil
+        else
+            -- 1) ROM -> Arquivo (apenas campos de propriedade da ROM)
+            local rom_tx_write = mem_read_u32(mailbox_addr + OFF_TX_WRITE_IDX)
+            if rom_tx_write ~= last_tx_write then
+                copy_tx_rom_to_file(mb_file, mailbox_addr, last_tx_write, rom_tx_write)
+                last_tx_write = rom_tx_write
+            end
+
+            file_write(mb_file, OFF_MAGIC0, mem_read_bytes(mailbox_addr + OFF_MAGIC0, 16))
+            file_write(mb_file, OFF_ROM_FLAGS, mem_read_bytes(mailbox_addr + OFF_ROM_FLAGS, 4))
+            file_write(mb_file, OFF_TX_WRITE_IDX, pack_u32_le(rom_tx_write))
+            file_write(mb_file, OFF_RX_READ_IDX, mem_read_bytes(mailbox_addr + OFF_RX_READ_IDX, 4))
+            file_write(
+                mb_file,
+                OFF_LOCAL_REVISION,
+                mem_read_bytes(mailbox_addr + OFF_LOCAL_REVISION, OFF_HEADER_END - OFF_LOCAL_REVISION)
+            )
+            mb_file:flush()
+
+            -- 2) Arquivo -> ROM (apenas campos de propriedade do Bridge)
+            local bridge_hb_and_flags = file_read(mb_file, OFF_BRIDGE_HEARTBEAT, 8)
+            if #bridge_hb_and_flags == 8 then
+                mem_write_bytes(mailbox_addr + OFF_BRIDGE_HEARTBEAT, bridge_hb_and_flags)
+            end
+
+            local file_room = file_read(mb_file, OFF_ROOM_CODE, 16)
+            if #file_room == 16 and string.byte(file_room, 1) ~= 0 then
+                mem_write_bytes(mailbox_addr + OFF_ROOM_CODE, file_room)
+            end
+
+            local file_tx_read = unpack_u32_le(file_read(mb_file, OFF_TX_READ_IDX, 4))
+            mem_write_u32(mailbox_addr + OFF_TX_READ_IDX, file_tx_read)
+
+            local file_rx_write = unpack_u32_le(file_read(mb_file, OFF_RX_WRITE_IDX, 4))
+            if file_rx_write ~= last_rx_write then
+                copy_rx_file_to_rom(mb_file, mailbox_addr, last_rx_write, file_rx_write)
+                last_rx_write = file_rx_write
+                mem_write_u32(mailbox_addr + OFF_RX_WRITE_IDX, file_rx_write)
+            end
+        end
+    end
+
+    emu.frameadvance()
+end

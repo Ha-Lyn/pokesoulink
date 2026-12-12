@@ -33,6 +33,7 @@
 #include "save_wifi_history.h"
 #include "save_block_23.h"
 #include "frontier_save_access.h"
+#include "soullink.h"
 
 // These macros are temporary. As the respective sources
 // are decompiled, the calls should be phased out.
@@ -367,6 +368,12 @@ const struct ExtraSaveChunkHeader gExtraSaveChunkHeaders[] = {
      SAVE_PAGE_MAX + 10,
      (SAVESIZEFN)BattleRecord_sizeof,
      (SAVEINITFN)BattleRecord_Init,
+     },
+    {
+     SOULLINK_EXTRA_SAVE_CHUNK_ID,
+     SAVE_PAGE_MAX + 12,
+     (SAVESIZEFN)SoulLinkSave_sizeof,
+     (SAVEINITFN)SoulLinkSave_Init,
      },
 };
 

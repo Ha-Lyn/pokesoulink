@@ -357,6 +357,8 @@ Static main
     Object src/view_rankings_task.o
     Object src/pokemon_mood.o
     Object src/swarm.o
+    Object src/soullink.o
+    Object src/soullink_transport_mailbox.o
 
     ### Vendor libraries ###
     Object asm/middleware.o

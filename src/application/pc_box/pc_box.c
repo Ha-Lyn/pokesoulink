@@ -30,6 +30,7 @@
 #include "pokemon_storage_system.h"
 #include "render_window.h"
 #include "save_arrays.h"
+#include "soullink.h"
 #include "sprite_system.h"
 #include "touchscreen.h"
 #include "yes_no_prompt.h"
@@ -351,12 +352,20 @@ BoxPokemon *PCBox_GetSlotBoxMon(PCBoxWork *work, u32 boxId, u32 idx) {
     return PCStorage_GetMonByIndexPair(work->storage, boxId, idx);
 }
 
-void PCBox_DeleteSlotMon(PCBoxWork *work, u32 boxId, u32 idx) {
+static void PCBox_DeleteSlotMonInternal(PCBoxWork *work, u32 boxId, u32 idx) {
     if (idx < PC_BOX_SLOT_PARTY_START) {
         PCStorage_DeleteBoxMonByIndexPair(work->storage, boxId, idx);
     } else {
         Party_RemoveMon(work->party, idx - PC_BOX_SLOT_PARTY_START);
     }
+}
+
+void PCBox_DeleteSlotMon(PCBoxWork *work, u32 boxId, u32 idx) {
+    BoxPokemon *boxMon = PCBox_GetSlotBoxMon(work, boxId, idx);
+    if (boxMon != NULL) {
+        SoulLink_OnMonReleased(work->args->saveData, boxMon);
+    }
+    PCBox_DeleteSlotMonInternal(work, boxId, idx);
 }
 
 static void PCBox_SwapBoxAndPartyMon(PCBoxWork *work, PCBoxMoveEntry *boxEntry, PCBoxMoveEntry *partyEntry) {
@@ -369,6 +378,8 @@ static void PCBox_SwapBoxAndPartyMon(PCBoxWork *work, PCBoxMoveEntry *boxEntry, 
     SetMonData(partyEntry->mon, MON_DATA_MOOD, &mood);
     Party_SafeCopyMonToSlot_ResetAprijuiceModifiers(work->party, slot, boxEntry->mon);
     PCStorage_PlaceMonInBoxByIndexPair(work->storage, work->activeBox, partyEntry->to, Mon_GetBoxMon(partyEntry->mon));
+    SoulLink_OnMonMovedPC(work->args->saveData, Mon_GetBoxMon(boxEntry->mon), TRUE, 0xFF, (u8)slot);
+    SoulLink_OnMonMovedPC(work->args->saveData, Mon_GetBoxMon(partyEntry->mon), FALSE, (u8)work->activeBox, (u8)partyEntry->to);
     PCBox_DrawBoxThumbnail(work, work->activeBox);
     PCBox_RefreshTrayBoxThumbnail(work, work->activeBox);
 }
@@ -376,7 +387,8 @@ static void PCBox_SwapBoxAndPartyMon(PCBoxWork *work, PCBoxMoveEntry *boxEntry, 
 static void PCBox_MoveBoxMonToParty(PCBoxWork *work, PCBoxMoveEntry *entry) {
     CopyBoxPokemonToPokemon(PCBox_GetSlotBoxMon(work, work->activeBox, entry->from), entry->mon);
     Party_AddMon(work->party, entry->mon);
-    PCBox_DeleteSlotMon(work, work->activeBox, entry->from);
+    PCBox_DeleteSlotMonInternal(work, work->activeBox, entry->from);
+    SoulLink_OnMonMovedPC(work->args->saveData, Mon_GetBoxMon(entry->mon), TRUE, 0xFF, (u8)(Party_GetCount(work->party) - 1));
     PCBox_DrawBoxThumbnail(work, work->activeBox);
     PCBox_RefreshTrayBoxThumbnail(work, work->activeBox);
 }
@@ -388,7 +400,8 @@ static void PCBox_MovePartyMonToBox(PCBoxWork *work, PCBoxMoveEntry *entry) {
     mood = 0;
     SetMonData(mon, MON_DATA_MOOD, &mood);
     PCStorage_PlaceMonInBoxByIndexPair(work->storage, work->activeBox, entry->to, Mon_GetBoxMon(mon));
-    PCBox_DeleteSlotMon(work, work->activeBox, entry->from);
+    SoulLink_OnMonMovedPC(work->args->saveData, Mon_GetBoxMon(mon), FALSE, (u8)work->activeBox, (u8)entry->to);
+    PCBox_DeleteSlotMonInternal(work, work->activeBox, entry->from);
     PCBox_DrawBoxThumbnail(work, work->activeBox);
     PCBox_RefreshTrayBoxThumbnail(work, work->activeBox);
 }
@@ -415,7 +428,7 @@ static void PCBox_MovePartyMonToEnd(PCBoxWork *work, PCBoxMoveEntry *entry) {
     u32 last;
     CopyPokemonToPokemon(Party_GetMonByIndex(work->party, slot), entry->mon);
     Party_GetMonAprijuiceModifiers(work->party, &sub, slot);
-    PCBox_DeleteSlotMon(work, work->activeBox, entry->from);
+    PCBox_DeleteSlotMonInternal(work, work->activeBox, entry->from);
     Party_AddMon(work->party, entry->mon);
     last = Party_GetCount(work->party) - 1;
     Party_SetMonAprijuiceModifiers(work->party, &sub, last);
@@ -425,6 +438,7 @@ static void PCBox_MoveBoxMonToOtherBox(PCBoxWork *work, PCBoxMoveEntry *entry) {
     BoxPokemon *mon = PCBox_GetSlotBoxMon(work, work->activeBox, entry->from);
     u32 box = PCBox_GetTargetBoxId(work, entry->to);
     PCStorage_PlaceMonInBoxFirstEmptySlot(work->storage, box, mon);
+    SoulLink_OnMonMovedPC(work->args->saveData, mon, FALSE, (u8)box, 0xFF);
     PCStorage_DeleteBoxMonByIndexPair(work->storage, work->activeBox, entry->from);
     PCBox_DrawBoxThumbnail(work, work->activeBox);
     PCBox_RefreshTrayBoxThumbnail(work, work->activeBox);
@@ -439,7 +453,8 @@ static void PCBox_MovePartyMonToOtherBox(PCBoxWork *work, PCBoxMoveEntry *entry)
         Mon_UpdateShayminForm(entry->mon, 0);
     }
     PCStorage_PlaceMonInBoxFirstEmptySlot(work->storage, box, Mon_GetBoxMon(entry->mon));
-    PCBox_DeleteSlotMon(work, work->activeBox, entry->from);
+    SoulLink_OnMonMovedPC(work->args->saveData, Mon_GetBoxMon(entry->mon), FALSE, (u8)box, 0xFF);
+    PCBox_DeleteSlotMonInternal(work, work->activeBox, entry->from);
     PCBox_DrawBoxThumbnail(work, box);
     PCBox_RefreshTrayBoxThumbnail(work, box);
 }

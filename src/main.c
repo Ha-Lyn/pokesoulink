@@ -19,6 +19,7 @@
 #include "swap_3d_buffers.h"
 #include "communication_core.h"
 #include "comm_state.h"
+#include "soullink.h"
 #include "wfc_user_info_warning.h"
 
 FS_EXTERN_OVERLAY(intro_title);
@@ -60,6 +61,7 @@ void NitroMain(void) {
     FontID_Alloc(3, HEAP_ID_3);
     gMainOverlayState.args.unk_00 = -1;
     gMainOverlayState.args.saveData = SaveData_New();
+    SoulLink_Init(gMainOverlayState.args.saveData);
     Sound_ResetFieldBGMStopOnce();
     InitSoundData(Save_Chatot_Get(gMainOverlayState.args.saveData), Save_PlayerData_GetOptionsAddr(gMainOverlayState.args.saveData));
     Init_Timer3();
@@ -113,6 +115,7 @@ void NitroMain(void) {
                 gSystem.vblankCounter++;
             }
         }
+        SoulLink_FrameUpdate(gMainOverlayState.args.saveData);
         GF_RTC_UpdateOnFrame();
         IGTCounter_Update();
         Handle3DBufferSwapRequest();

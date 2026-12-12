@@ -1,0 +1,182 @@
+#ifndef POKEHEARTGOLD_SOULLINK_H
+#define POKEHEARTGOLD_SOULLINK_H
+
+#include "global.h"
+
+#include "pokemon_types_def.h"
+#include "save.h"
+
+#define SOULLINK_EXTRA_SAVE_CHUNK_ID 6
+
+#define SOULLINK_PKT_MAGIC          0x534Cu // bytes 0x4C, 0x53
+#define SOULLINK_PROTO_VERSION      1u
+#define SOULLINK_MAX_PAYLOAD        512u
+#define SOULLINK_ROOM_CODE_LEN      16u
+#define SOULLINK_MAX_TRACKED_MONS   128u
+#define SOULLINK_OUTBOX_CAPACITY    32u
+#define SOULLINK_SNAPSHOT_CHUNK_MAX 12u
+
+#define SOULLINK_SAVE_MAGIC         0x534C5356u // "SLSV"
+#define SOULLINK_SAVE_VERSION       1u
+
+enum SoulLinkPacketType {
+    SL_PKT_HANDSHAKE      = 1,
+    SL_PKT_FULL_SNAPSHOT  = 2,
+    SL_PKT_PARTY_UPDATE   = 3,
+    SL_PKT_MON_EVENT      = 4,
+    SL_PKT_ACK            = 5,
+    SL_PKT_HEARTBEAT      = 6,
+    SL_PKT_RELAY_STATUS   = 7
+};
+
+#define SL_PKT_FLAG_NEEDS_ACK       0x01u
+#define SL_SNAPSHOT_FLAG_LAST_CHUNK 0x01u
+
+typedef struct SoulLinkPacketHeader {
+    /* 0x00 */ u16 magic;
+    /* 0x02 */ u8  type;
+    /* 0x03 */ u8  flags;
+    /* 0x04 */ u16 seq;
+    /* 0x06 */ u16 payloadLen;
+} SoulLinkPacketHeader; // 8 bytes
+
+enum SoulLinkMonLocation {
+    SL_LOC_NONE         = 0,
+    SL_LOC_PARTY        = 1,
+    SL_LOC_PC_BOX       = 2,
+    SL_LOC_DAYCARE      = 3,
+    SL_LOC_FAINTED_DEAD = 4,
+    SL_LOC_RELEASED     = 5
+};
+
+enum SoulLinkMonEventType {
+    SL_EV_CAUGHT    = 1,
+    SL_EV_FAINTED   = 2,
+    SL_EV_BOXED     = 3,
+    SL_EV_WITHDRAWN = 4,
+    SL_EV_RELEASED  = 5,
+    SL_EV_EVOLVED   = 6,
+    SL_EV_UPDATED   = 7
+};
+
+#define SL_MON_FLAG_FORM_MASK    0x001Fu
+#define SL_MON_FLAG_GENDER_SHIFT 5u
+#define SL_MON_FLAG_GENDER_MASK  0x0060u
+#define SL_MON_FLAG_IS_EGG       0x0080u
+#define SL_MON_FLAG_IS_SHINY     0x0100u
+#define SL_MON_FLAG_IS_DEAD      0x0200u
+
+typedef struct SoulLinkMonRecord {
+    /* 0x00 */ u32 personality;
+    /* 0x04 */ u32 otId;
+    /* 0x08 */ u16 species;
+    /* 0x0A */ u16 heldItem;
+    /* 0x0C */ u16 metLocation;
+    /* 0x0E */ u16 hp;
+    /* 0x10 */ u16 maxHp;
+    /* 0x12 */ u16 flags;
+    /* 0x14 */ u32 status;
+    /* 0x18 */ u8  level;
+    /* 0x19 */ u8  location;
+    /* 0x1A */ u8  boxIdx;
+    /* 0x1B */ u8  slotIdx;
+    /* 0x1C */ u32 lastUpdateTick;
+} SoulLinkMonRecord; // 32 bytes
+
+typedef struct SoulLinkPayloadHandshake {
+    /* 0x00 */ u16  protoVersion;
+    /* 0x02 */ u16  trainerName[PLAYER_NAME_LENGTH + 1];
+    /* 0x12 */ u16  localNextEventSeq;
+    /* 0x14 */ u32  trainerId;
+    /* 0x18 */ u32  localRevision;
+    /* 0x1C */ u16  partnerLastRecvSeq;
+    /* 0x1E */ u16  pad;
+    /* 0x20 */ char roomCode[SOULLINK_ROOM_CODE_LEN];
+} SoulLinkPayloadHandshake; // 48 bytes
+
+typedef struct SoulLinkPayloadPartyUpdate {
+    /* 0x00 */ u32 revision;
+    /* 0x04 */ u8  partyCount;
+    /* 0x05 */ u8  pad[3];
+    /* 0x08 */ SoulLinkMonRecord party[PARTY_SIZE];
+} SoulLinkPayloadPartyUpdate; // 200 bytes
+
+typedef struct SoulLinkPayloadSnapshotHeader {
+    /* 0x00 */ u32 revision;
+    /* 0x04 */ u16 totalMons;
+    /* 0x06 */ u16 startIndex;
+    /* 0x08 */ u8  count;
+    /* 0x09 */ u8  flags;
+    /* 0x0A */ u16 pad;
+} SoulLinkPayloadSnapshotHeader; // 12 bytes
+
+typedef struct SoulLinkPayloadMonEvent {
+    /* 0x00 */ u16 eventSeq;
+    /* 0x02 */ u8  eventType;
+    /* 0x03 */ u8  pad;
+    /* 0x04 */ u32 revision;
+    /* 0x08 */ SoulLinkMonRecord mon;
+} SoulLinkPayloadMonEvent; // 40 bytes
+
+typedef struct SoulLinkPayloadAck {
+    /* 0x00 */ u16 ackedEventSeq;
+    /* 0x02 */ u16 pad;
+    /* 0x04 */ u32 partnerRevision;
+} SoulLinkPayloadAck; // 8 bytes
+
+typedef struct SoulLinkPayloadHeartbeat {
+    /* 0x00 */ u32 revision;
+    /* 0x04 */ u16 localMonCount;
+    /* 0x06 */ u16 pad;
+} SoulLinkPayloadHeartbeat; // 8 bytes
+
+typedef struct SoulLinkPayloadRelayStatus {
+    /* 0x00 */ u8  connectedToRelay;
+    /* 0x01 */ u8  partnerOnline;
+    /* 0x02 */ u16 peerCount;
+} SoulLinkPayloadRelayStatus; // 4 bytes
+
+typedef struct SoulLinkSaveData {
+    /* 0x0000 */ u32  magic;
+    /* 0x0004 */ u16  version;
+    /* 0x0006 */ u16  flags;
+    /* 0x0008 */ char roomCode[SOULLINK_ROOM_CODE_LEN];
+    /* 0x0018 */ u32  localTrainerId;
+    /* 0x001C */ u32  partnerTrainerId;
+    /* 0x0020 */ u16  partnerTrainerName[PLAYER_NAME_LENGTH + 1];
+    /* 0x0030 */ u32  localRevision;
+    /* 0x0034 */ u32  partnerRevision;
+    /* 0x0038 */ u16  localNextEventSeq;
+    /* 0x003A */ u16  partnerLastRecvSeq;
+    /* 0x003C */ u16  localMonCount;
+    /* 0x003E */ u16  partnerMonCount;
+    /* 0x0040 */ u8   localPartyCount;
+    /* 0x0041 */ u8   partnerPartyCount;
+    /* 0x0042 */ u8   outboxHead;
+    /* 0x0043 */ u8   outboxCount;
+    /* 0x0044 */ u32  reserved[3];
+    /* 0x0050 */ SoulLinkMonRecord localParty[PARTY_SIZE];
+    /* 0x0110 */ SoulLinkMonRecord partnerParty[PARTY_SIZE];
+    /* 0x01D0 */ SoulLinkMonRecord localMons[SOULLINK_MAX_TRACKED_MONS];
+    /* 0x11D0 */ SoulLinkMonRecord partnerMons[SOULLINK_MAX_TRACKED_MONS];
+    /* 0x21D0 */ SoulLinkPayloadMonEvent outbox[SOULLINK_OUTBOX_CAPACITY];
+} SoulLinkSaveData; // 0x26D0 (9936) bytes <= 0x2F00
+
+u32 SoulLinkSave_sizeof(void);
+void SoulLinkSave_Init(SoulLinkSaveData *data);
+
+void SoulLink_Init(SaveData *saveData);
+void SoulLink_OnSaveLoaded(SaveData *saveData);
+void SoulLink_OnSaveWritten(SaveData *saveData);
+BOOL SoulLink_FlushSave(SaveData *saveData);
+void SoulLink_FrameUpdate(SaveData *saveData);
+
+void SoulLink_OnMonCaught(SaveData *saveData, Pokemon *mon, BOOL sentToBox);
+void SoulLink_OnMonReleased(SaveData *saveData, BoxPokemon *boxMon);
+void SoulLink_OnMonMovedPC(SaveData *saveData, BoxPokemon *boxMon, BOOL toParty, u8 boxIdx, u8 slotIdx);
+
+const SoulLinkSaveData *SoulLink_GetSaveData(void);
+BOOL SoulLink_IsRelayConnected(void);
+BOOL SoulLink_IsPartnerOnline(void);
+
+#endif // POKEHEARTGOLD_SOULLINK_H
