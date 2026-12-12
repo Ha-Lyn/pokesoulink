@@ -35,4 +35,7 @@ def apply_finite_interleaves(lines, groups):
         lines[at:at + len(old)] = [indent + row for row in group['output']]
     return lines
 lines = apply_finite_interleaves(lines, plan.get('finite_interleaves', []))
+keep_line = 'KEEP_SECTION { .rodata.unified_00, .rodata.snd_decibel, .rodata.unified_01, .bss.unified_00, .bss.unified_04 }'
+if keep_line not in lines:
+    lines.insert(0, keep_line)
 path.write_text('\n'.join(lines)+'\n')
