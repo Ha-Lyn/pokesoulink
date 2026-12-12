@@ -44,6 +44,8 @@ typedef struct SoulLinkRuntimeState {
     BOOL              partnerHistoryRewound;
     u32               snapshotTxRevision;
     u16               snapshotTxTotal;
+    u16               snapshotTxNextSeq;
+    u16               snapshotStageNextSeq;
     BOOL              partyUpdatePending;
     BOOL              outboxOverflowed;
     u8                pendingBattleCatchCount;
@@ -393,26 +395,30 @@ static BOOL SoulLink_RecordFromBoxMon(
     return TRUE;
 }
 
-static void SoulLink_ResetPartnerSessionState(void) {
+static void SoulLink_ResetReceiveHistory(void) {
     sSoulLinkState.save.partnerTrainerId = 0u;
     MI_CpuClear8(sSoulLinkState.save.partnerTrainerName, sizeof(sSoulLinkState.save.partnerTrainerName));
     MI_CpuClear8(sSoulLinkState.save.partnerParty, sizeof(sSoulLinkState.save.partnerParty));
     MI_CpuClear8(sSoulLinkState.save.partnerMons, sizeof(sSoulLinkState.save.partnerMons));
-    MI_CpuClear8(sSoulLinkState.save.outbox, sizeof(sSoulLinkState.save.outbox));
+
     sSoulLinkState.save.partnerPartyCount = 0u;
     sSoulLinkState.save.partnerMonCount = 0u;
     sSoulLinkState.save.partnerRevision = 0u;
     sSoulLinkState.save.partnerLastRecvSeq = 0u;
-    sSoulLinkState.save.outboxHead = 0u;
-    sSoulLinkState.save.outboxCount = 0u;
-    sSoulLinkState.save.localNextEventSeq = 1u;
-
     sSoulLinkState.committedSnapshotRev = 0u;
     sSoulLinkState.partnerHistoryRewound = FALSE;
     sSoulLinkState.snapshotStageActive = FALSE;
     sSoulLinkState.snapshotStageRevision = 0u;
     sSoulLinkState.snapshotStageTotal = 0u;
     sSoulLinkState.snapshotStageNextIndex = 0u;
+}
+
+static void SoulLink_ResetPartnerSessionState(void) {
+    SoulLink_ResetReceiveHistory();
+    MI_CpuClear8(sSoulLinkState.save.outbox, sizeof(sSoulLinkState.save.outbox));
+    sSoulLinkState.save.outboxHead = 0u;
+    sSoulLinkState.save.outboxCount = 0u;
+    sSoulLinkState.save.localNextEventSeq = 1u;
     sSoulLinkState.snapshotInProgress = FALSE;
     sSoulLinkState.snapshotNextIdx = 0u;
     sSoulLinkState.snapshotTxRevision = 0u;
@@ -525,7 +531,9 @@ static BOOL SoulLink_SendHandshake(SaveData *saveData) {
     hs.protoVersion = SOULLINK_PROTO_VERSION;
     hs.localNextEventSeq = sSoulLinkState.save.localNextEventSeq;
     hs.localRevision = sSoulLinkState.save.localRevision;
-    hs.partnerLastRecvSeq = sSoulLinkState.save.partnerLastRecvSeq;
+    // The relay may forward this before we know who joined. Only explicit
+    // ACKs after synchronization can retire the recipient's events.
+    hs.partnerLastRecvSeq = 0u;
     hs.pad = 0u;
 
     if (saveData != NULL) {
@@ -595,6 +603,7 @@ static void SoulLink_BeginFullSync(SaveData *saveData) {
     sSoulLinkState.snapshotNextIdx = 0u;
     sSoulLinkState.snapshotTxRevision = sSoulLinkState.save.localRevision;
     sSoulLinkState.snapshotTxTotal = total;
+    sSoulLinkState.snapshotTxNextSeq = sSoulLinkState.save.localNextEventSeq;
     sSoulLinkState.outboxOverflowed = FALSE;
 }
 
@@ -636,7 +645,7 @@ static void SoulLink_StepSnapshotTransfer(void) {
     hdr.startIndex = start;
     hdr.count = count;
     hdr.flags = (u8)(((u16)(start + count) >= total) ? SL_SNAPSHOT_FLAG_LAST_CHUNK : 0u);
-    hdr.pad = 0u;
+    hdr.nextEventSeq = sSoulLinkState.snapshotTxNextSeq;
 
     MI_CpuCopy8(&hdr, sSoulLinkState.txScratch, sizeof(hdr));
     if (count > 0u) {
@@ -748,9 +757,11 @@ static void SoulLink_HandleFullSnapshot(const u8 *payload, u16 payloadLen) {
         sSoulLinkState.snapshotStageActive = TRUE;
         sSoulLinkState.snapshotStageRevision = sh.revision;
         sSoulLinkState.snapshotStageTotal = sh.totalMons;
+        sSoulLinkState.snapshotStageNextSeq = sh.nextEventSeq;
         sSoulLinkState.snapshotStageNextIndex = 0u;
     } else if (!sSoulLinkState.snapshotStageActive
                || sh.revision != sSoulLinkState.snapshotStageRevision
+               || sh.nextEventSeq != sSoulLinkState.snapshotStageNextSeq
                || sh.totalMons != sSoulLinkState.snapshotStageTotal
                || sh.startIndex != sSoulLinkState.snapshotStageNextIndex) {
         sSoulLinkState.snapshotStageActive = FALSE;
@@ -834,6 +845,13 @@ static void SoulLink_HandleFullSnapshot(const u8 *payload, u16 payloadLen) {
                 if (sSoulLinkState.snapshotStageRevision > sSoulLinkState.save.partnerRevision) {
                     sSoulLinkState.save.partnerRevision = sSoulLinkState.snapshotStageRevision;
                 }
+            }
+            // Only a complete snapshot supersedes missing events. Sequence
+            // zero is reserved, so the predecessor of 1 wraps to 65535.
+            if (sh.nextEventSeq != 0u) {
+                sSoulLinkState.save.partnerLastRecvSeq = (sh.nextEventSeq == 1u)
+                    ? 0xFFFFu : (u16)(sh.nextEventSeq - 1u);
+                SoulLink_SendAck(sSoulLinkState.save.partnerLastRecvSeq);
             }
             sSoulLinkState.snapshotStageActive = FALSE;
             SoulLink_MarkDirty();
@@ -966,9 +984,11 @@ static void SoulLink_HandleHandshake(const u8 *payload, u16 payloadLen) {
         return;
     }
 
-    samePartner = (sSoulLinkState.save.partnerTrainerId != 0u
-                   && sSoulLinkState.save.partnerTrainerId == hs.trainerId);
-    if (samePartner) {
+    samePartner = (sSoulLinkState.save.partnerTrainerId == hs.trainerId);
+    if (!samePartner) {
+        // Keep our in-flight snapshot and local sequence intact.
+        SoulLink_ResetReceiveHistory();
+    } else {
         BOOL revRewound = (hs.localRevision < sSoulLinkState.save.partnerRevision);
         BOOL seqRewound = FALSE;
 
@@ -992,9 +1012,7 @@ static void SoulLink_HandleHandshake(const u8 *payload, u16 payloadLen) {
         sSoulLinkState.committedSnapshotRev = 0u;
         sSoulLinkState.snapshotStageActive = FALSE;
         sSoulLinkState.save.partnerRevision = hs.localRevision;
-        sSoulLinkState.save.partnerLastRecvSeq = (hs.localNextEventSeq > 1u)
-            ? (u16)(hs.localNextEventSeq - 1u)
-            : 0u;
+        // Defer the sequence reset until the snapshot commits.
     } else if (hs.localRevision > sSoulLinkState.save.partnerRevision) {
         sSoulLinkState.save.partnerRevision = hs.localRevision;
     }
@@ -1006,7 +1024,6 @@ static void SoulLink_HandleHandshake(const u8 *payload, u16 payloadLen) {
         sSoulLinkState.save.roomCode[SOULLINK_ROOM_CODE_LEN - 1u] = '\0';
     }
 
-    SoulLink_OutboxAckUpTo(hs.partnerLastRecvSeq);
     SoulLink_MarkDirty();
 }
 

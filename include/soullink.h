@@ -108,7 +108,7 @@ typedef struct SoulLinkPayloadSnapshotHeader {
     /* 0x06 */ u16 startIndex;
     /* 0x08 */ u8  count;
     /* 0x09 */ u8  flags;
-    /* 0x0A */ u16 pad;
+    /* 0x0A */ u16 nextEventSeq; // First event after snapshot, zero for legacy senders
 } SoulLinkPayloadSnapshotHeader; // 12 bytes
 
 typedef struct SoulLinkPayloadMonEvent {

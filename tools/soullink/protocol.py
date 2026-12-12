@@ -569,7 +569,7 @@ class FullSnapshotPayload:
     start_index: int = 0
     count: int = 0
     flags: int = 0
-    pad: int = 0
+    pad: int = 0  # ROM nextEventSeq at 0x0A, zero for legacy snapshots
     mons: list[SoulLinkMonRecord] = field(default_factory=list)
 
     def pack(self) -> bytes:
