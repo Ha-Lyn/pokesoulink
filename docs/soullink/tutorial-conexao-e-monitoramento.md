@@ -273,15 +273,18 @@ for bank, off in ((0, 47 * 0x1000), (1, 0x40000 + 47 * 0x1000)):
     magic, ver, flags = struct.unpack_from("<IHH", data, off)
     fmagic, saveno, size, idx, crc = struct.unpack_from("<IIIHH", data, off + SIZE)
     calc = crc16_ccitt(data[off : off + SIZE + 14])
-    ok = (magic == 0x534C5356 and fmagic == 0x20060623 and idx == 6 and size == SIZE and crc == calc)
-    print(f"Espelho {bank} (0x{off:05X}): {'VALIDO' if ok else 'INVALIDO'} saveno={saveno} magic=0x{magic:08X} fmagic=0x{fmagic:08X} idx={idx} size=0x{size:X} crc=0x{crc:04X}/0x{calc:04X}")
-    if ok and (best is None or is_newer_saveno(saveno, best[0])):
-        best = (saveno, bank, off, ver)
+    footer_ok = (fmagic == 0x20060623 and idx == 6 and size == SIZE and crc == calc)
+    print(f"Espelho {bank} (0x{off:05X}): {'FOOTER OK' if footer_ok else 'FOOTER INVALIDO'} saveno={saveno} magic=0x{magic:08X} fmagic=0x{fmagic:08X} idx={idx} size=0x{size:X} crc=0x{crc:04X}/0x{calc:04X}")
+    if footer_ok and (best is None or is_newer_saveno(saveno, best[0])):
+        best = (saveno, bank, off, magic, ver)
 
 if not best:
-    sys.exit("Nenhum espelho SoulLink valido encontrado.")
+    sys.exit("Nenhum espelho ExtraSaveChunk #6 valido encontrado.")
 
-saveno, bank, off, ver = best
+saveno, bank, off, magic, ver = best
+if magic != 0x534C5356 or ver != 1:
+    sys.exit(f"Espelho ativo #{bank} (saveno={saveno}) tem payload SoulLink invalido (magic=0x{magic:08X}, ver={ver}); a ROM rejeitara este chunk.")
+
 room = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
 ltid, ptid = struct.unpack_from("<II", data, off + 0x18)
 lmons, pmons = struct.unpack_from("<HH", data, off + 0x3C)
@@ -321,4 +324,4 @@ Antes de jogar, você pode validar o protocolo, o relay, o bridge e o adaptador 
 python3 -m unittest discover -s tools/soullink -v
 ```
 
-Saída esperada: `Ran 22 tests ... OK`.
+Saída esperada: todos os testes executados passam (`OK`).

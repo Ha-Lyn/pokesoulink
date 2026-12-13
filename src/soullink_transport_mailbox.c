@@ -65,6 +65,9 @@ void SoulLinkTransport_Init(void) {
 
 void SoulLinkTransport_FlushRx(void) {
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
+    if (gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen) {
+        return;
+    }
     gSoulLinkMailbox.rxReadIdx = gSoulLinkMailbox.rxWriteIdx & SOULLINK_RING_MASK;
     DC_FlushRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
 }
@@ -96,18 +99,26 @@ void SoulLinkTransport_Poll(
     char *roomCodeOut
 ) {
     u32 i;
+    BOOL bridgeSynced;
 
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
+    bridgeSynced = (gSoulLinkMailbox.bridgeAckGen == gSoulLinkMailbox.sessionGen);
 
     if (bridgeFlagsOut != NULL) {
-        *bridgeFlagsOut = gSoulLinkMailbox.bridgeFlags;
+        *bridgeFlagsOut = bridgeSynced ? gSoulLinkMailbox.bridgeFlags : 0u;
     }
 
     if (roomCodeOut != NULL) {
-        for (i = 0u; i < SOULLINK_ROOM_CODE_LEN; i++) {
-            roomCodeOut[i] = gSoulLinkMailbox.roomCode[i];
+        if (bridgeSynced) {
+            for (i = 0u; i < SOULLINK_ROOM_CODE_LEN; i++) {
+                roomCodeOut[i] = gSoulLinkMailbox.roomCode[i];
+            }
+            roomCodeOut[SOULLINK_ROOM_CODE_LEN - 1u] = '\0';
+        } else {
+            for (i = 0u; i < SOULLINK_ROOM_CODE_LEN; i++) {
+                roomCodeOut[i] = '\0';
+            }
         }
-        roomCodeOut[SOULLINK_ROOM_CODE_LEN - 1u] = '\0';
     }
 
     gSoulLinkMailbox.romHeartbeat++;
@@ -182,6 +193,10 @@ BOOL SoulLinkTransport_RecvPacket(SoulLinkPacketHeader *hdrOut, void *payloadOut
 
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
 
+    if (gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen) {
+        return FALSE;
+    }
+
     writeIdx = gSoulLinkMailbox.rxWriteIdx & SOULLINK_RING_MASK;
     readIdx = gSoulLinkMailbox.rxReadIdx & SOULLINK_RING_MASK;
     avail = (writeIdx - readIdx) & SOULLINK_RING_MASK;
@@ -232,6 +247,9 @@ BOOL SoulLinkTransport_RecvPacket(SoulLinkPacketHeader *hdrOut, void *payloadOut
 
 u32 SoulLinkTransport_GetBridgeFlags(void) {
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
+    if (gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen) {
+        return 0u;
+    }
     return gSoulLinkMailbox.bridgeFlags;
 }
 

@@ -46,6 +46,7 @@ typedef struct SoulLinkRuntimeState {
     u16               snapshotTxTotal;
     u16               snapshotTxNextSeq;
     u16               snapshotStageNextSeq;
+    BOOL              handshakePending;
     BOOL              partyUpdatePending;
     BOOL              outboxOverflowed;
     u8                pendingBattleCatchCount;
@@ -92,6 +93,10 @@ static u16 SoulLink_AllocEventSeq(void) {
         sSoulLinkState.save.localNextEventSeq = 1u;
     }
     return seq;
+}
+
+static u16 SoulLink_PrevEventSeq(u16 nextSeq) {
+    return (nextSeq == 1u) ? 0xFFFFu : (u16)(nextSeq - 1u);
 }
 
 static void SoulLink_MarkDirty(void) {
@@ -423,9 +428,9 @@ static void SoulLink_ResetPartnerSessionState(void) {
     sSoulLinkState.snapshotNextIdx = 0u;
     sSoulLinkState.snapshotTxRevision = 0u;
     sSoulLinkState.snapshotTxTotal = 0u;
+    sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
-    sSoulLinkState.pendingBattleCatchCount = 0u;
 }
 
 static void SoulLink_OutboxPush(const SoulLinkPayloadMonEvent *ev) {
@@ -509,6 +514,7 @@ static void SoulLink_EmitLocalEvent(u8 eventType, const SoulLinkMonRecord *mon) 
     SoulLink_MarkDirty();
 
     if (sSoulLinkState.partnerOnline
+        && !sSoulLinkState.handshakePending
         && !sSoulLinkState.snapshotInProgress
         && sSoulLinkState.save.outboxCount == 1u) {
         SoulLinkTransport_SendPacket(
@@ -526,6 +532,7 @@ static BOOL SoulLink_SendHandshake(SaveData *saveData) {
     PlayerProfile *profile;
     const u16 *namePtr;
     u32 i;
+    BOOL sent;
 
     MI_CpuClear8(&hs, sizeof(hs));
     hs.protoVersion = SOULLINK_PROTO_VERSION;
@@ -556,13 +563,15 @@ static BOOL SoulLink_SendHandshake(SaveData *saveData) {
         hs.roomCode[i] = sSoulLinkState.save.roomCode[i];
     }
 
-    return SoulLinkTransport_SendPacket(
+    sent = SoulLinkTransport_SendPacket(
         SL_PKT_HANDSHAKE,
         0u,
         SoulLink_AllocTxSeq(),
         &hs,
         sizeof(SoulLinkPayloadHandshake)
     );
+    sSoulLinkState.handshakePending = !sent;
+    return sent;
 }
 
 static BOOL SoulLink_SendPartyUpdate(void) {
@@ -849,8 +858,7 @@ static void SoulLink_HandleFullSnapshot(const u8 *payload, u16 payloadLen) {
             // Only a complete snapshot supersedes missing events. Sequence
             // zero is reserved, so the predecessor of 1 wraps to 65535.
             if (sh.nextEventSeq != 0u) {
-                sSoulLinkState.save.partnerLastRecvSeq = (sh.nextEventSeq == 1u)
-                    ? 0xFFFFu : (u16)(sh.nextEventSeq - 1u);
+                sSoulLinkState.save.partnerLastRecvSeq = SoulLink_PrevEventSeq(sh.nextEventSeq);
                 SoulLink_SendAck(sSoulLinkState.save.partnerLastRecvSeq);
             }
             sSoulLinkState.snapshotStageActive = FALSE;
@@ -954,6 +962,9 @@ static void SoulLink_HandleRelayStatus(SaveData *saveData, const u8 *payload, u1
     sSoulLinkState.partnerOnline = (u8)(rs.partnerOnline != 0u ? 1u : 0u);
     sSoulLinkState.peerCount = rs.peerCount;
 
+    if (!sSoulLinkState.relayConnected) {
+        sSoulLinkState.handshakePending = FALSE;
+    }
     if (prevPartnerOnline && !sSoulLinkState.partnerOnline) {
         sSoulLinkState.snapshotStageActive = FALSE;
         sSoulLinkState.snapshotInProgress = FALSE;
@@ -992,8 +1003,8 @@ static void SoulLink_HandleHandshake(const u8 *payload, u16 payloadLen) {
         BOOL revRewound = (hs.localRevision < sSoulLinkState.save.partnerRevision);
         BOOL seqRewound = FALSE;
 
-        if (sSoulLinkState.save.partnerLastRecvSeq != 0u && hs.localNextEventSeq > 0u) {
-            u16 partnerTipSeq = (u16)(hs.localNextEventSeq - 1u);
+        if (sSoulLinkState.save.partnerLastRecvSeq != 0u && hs.localNextEventSeq != 0u) {
+            u16 partnerTipSeq = SoulLink_PrevEventSeq(hs.localNextEventSeq);
             u16 seqDelta = (u16)(sSoulLinkState.save.partnerLastRecvSeq - partnerTipSeq);
             if (seqDelta > 0u && seqDelta < 0x8000u) {
                 seqRewound = TRUE;
@@ -1011,8 +1022,9 @@ static void SoulLink_HandleHandshake(const u8 *payload, u16 payloadLen) {
         sSoulLinkState.partnerHistoryRewound = TRUE;
         sSoulLinkState.committedSnapshotRev = 0u;
         sSoulLinkState.snapshotStageActive = FALSE;
-        sSoulLinkState.save.partnerRevision = hs.localRevision;
-        // Defer the sequence reset until the snapshot commits.
+        // Defer lowering partnerRevision and partnerLastRecvSeq until the
+        // replacement FULL_SNAPSHOT commits so saving mid-resync never loses
+        // rewind detection across a restart.
     } else if (hs.localRevision > sSoulLinkState.save.partnerRevision) {
         sSoulLinkState.save.partnerRevision = hs.localRevision;
     }
@@ -1437,6 +1449,7 @@ void SoulLink_Init(SaveData *saveData) {
     sSoulLinkState.snapshotStageNextIndex = 0u;
     sSoulLinkState.committedSnapshotRev = 0u;
     sSoulLinkState.partnerHistoryRewound = FALSE;
+    sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
     sSoulLinkState.pendingBattleCatchCount = 0u;
@@ -1482,6 +1495,7 @@ void SoulLink_OnNewGame(void) {
     sSoulLinkState.snapshotNextIdx = 0u;
     sSoulLinkState.snapshotTxRevision = 0u;
     sSoulLinkState.snapshotTxTotal = 0u;
+    sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
     sSoulLinkState.pendingBattleCatchCount = 0u;
@@ -1534,6 +1548,7 @@ void SoulLink_OnSaveLoaded(SaveData *saveData) {
     sSoulLinkState.snapshotNextIdx = 0u;
     sSoulLinkState.snapshotTxRevision = 0u;
     sSoulLinkState.snapshotTxTotal = 0u;
+    sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
 
@@ -1692,6 +1707,7 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
         sSoulLinkState.lastBridgeFlags = 0u;
         sSoulLinkState.snapshotStageActive = FALSE;
         sSoulLinkState.snapshotInProgress = FALSE;
+        sSoulLinkState.handshakePending = FALSE;
         sSoulLinkState.partyUpdatePending = FALSE;
         return;
     }
@@ -1728,34 +1744,37 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
         sSoulLinkState.partnerOnline = (u8)((bridgeFlags & SL_BRIDGE_FLAG_PARTNER_ONLINE) != 0u ? 1u : 0u);
         sSoulLinkState.lastBridgeFlags = bridgeFlags;
 
+        if (!sSoulLinkState.relayConnected) {
+            sSoulLinkState.handshakePending = FALSE;
+        }
         if (prevPartner && !sSoulLinkState.partnerOnline) {
             sSoulLinkState.snapshotStageActive = FALSE;
             sSoulLinkState.snapshotInProgress = FALSE;
             sSoulLinkState.partyUpdatePending = FALSE;
         }
-        if ((!prevRelay || roomChanged) && sSoulLinkState.relayConnected) {
-            SoulLink_SendHandshake(saveData);
-        }
         if (!prevPartner && sSoulLinkState.partnerOnline) {
             SoulLink_BeginFullSync(saveData);
+        } else if ((!prevRelay || roomChanged || sSoulLinkState.handshakePending) && sSoulLinkState.relayConnected) {
+            SoulLink_SendHandshake(saveData);
         }
-    } else if (roomChanged && sSoulLinkState.relayConnected) {
+    } else if ((roomChanged || sSoulLinkState.handshakePending) && sSoulLinkState.relayConnected) {
         SoulLink_SendHandshake(saveData);
     }
 
     SoulLink_ProcessIncoming(saveData);
 
     if (sSoulLinkState.partnerOnline
+        && !sSoulLinkState.handshakePending
         && sSoulLinkState.outboxOverflowed
         && !sSoulLinkState.snapshotInProgress) {
         SoulLink_BeginFullSync(saveData);
     }
 
-    if (sSoulLinkState.partnerOnline && sSoulLinkState.partyUpdatePending) {
+    if (sSoulLinkState.partnerOnline && !sSoulLinkState.handshakePending && sSoulLinkState.partyUpdatePending) {
         SoulLink_SendPartyUpdate();
     }
 
-    if (sSoulLinkState.snapshotInProgress) {
+    if (sSoulLinkState.snapshotInProgress && !sSoulLinkState.handshakePending) {
         SoulLink_StepSnapshotTransfer();
     }
 
@@ -1767,6 +1786,7 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
     }
 
     if (sSoulLinkState.partnerOnline
+        && !sSoulLinkState.handshakePending
         && !sSoulLinkState.snapshotInProgress
         && sSoulLinkState.save.outboxCount > 0u
         && (u32)(sSoulLinkState.frameTick - sSoulLinkState.lastOutboxRetryTick) >= SOULLINK_OUTBOX_RETRY_FRAMES) {
@@ -1775,6 +1795,7 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
     }
 
     if ((sSoulLinkState.relayConnected || sSoulLinkState.partnerOnline)
+        && !sSoulLinkState.handshakePending
         && (u32)(sSoulLinkState.frameTick - sSoulLinkState.lastHeartbeatTick) >= SOULLINK_HEARTBEAT_INTERVAL_FRAMES) {
         sSoulLinkState.lastHeartbeatTick = sSoulLinkState.frameTick;
         SoulLink_SendHeartbeat();

@@ -297,6 +297,7 @@ class SimulatedRomInstance:
         self.session_gen: int = 1
         self._handshaked_this_link: bool = False
         self._sent_handshake_to_partner: bool = False
+        self._handshake_pending: bool = False
         self._tick_counter: int = 0
         self.handshakes_sent: int = 0
         self.full_snapshots_sent: int = 0
@@ -349,6 +350,7 @@ class SimulatedRomInstance:
         self.peer_count = 0
         self._handshaked_this_link = False
         self._sent_handshake_to_partner = False
+        self._handshake_pending = False
         if preserve_bridge_fields:
             # Mirror Lua adapter behavior: preserve Bridge-owned fields in file,
             # reset ONLY ROM-owned fields + txBuf.
@@ -373,9 +375,12 @@ class SimulatedRomInstance:
         self.partner_online = False
         self._handshaked_this_link = False
         self._sent_handshake_to_partner = False
+        self._handshake_pending = False
 
     def flush_rx(self) -> None:
-        """Mirror C ROM `SoulLinkTransport_FlushRx()`: advance rxReadIdx = rxWriteIdx."""
+        """Mirror C ROM `SoulLinkTransport_FlushRx()`: advance rxReadIdx = rxWriteIdx once synced."""
+        if self._read_u32(SL_MB_OFF_BRIDGE_ACK_GEN) != self._read_u32(SL_MB_OFF_SESSION_GEN):
+            return
         rx_write = self._read_u32(SL_MB_OFF_RX_WRITE_IDX)
         self._write_u32(SL_MB_OFF_RX_READ_IDX, rx_write)
 
@@ -496,6 +501,8 @@ class SimulatedRomInstance:
 
     def _drain_rx_frames(self) -> list[bytes]:
         frames: list[bytes] = []
+        if self._read_u32(SL_MB_OFF_BRIDGE_ACK_GEN) != self._read_u32(SL_MB_OFF_SESSION_GEN):
+            return frames
         rx_write = self._read_u32(SL_MB_OFF_RX_WRITE_IDX)
         rx_read = self._read_u32(SL_MB_OFF_RX_READ_IDX)
         avail = ring_used(rx_write, rx_read, SL_MAILBOX_RING_SIZE)
@@ -524,8 +531,7 @@ class SimulatedRomInstance:
 
     # --- High-level SoulLink Protocol Actions ---
 
-    def _send_handshake(self) -> None:
-        self.handshakes_sent += 1
+    def _send_handshake(self) -> bool:
         hs = HandshakePayload(
             proto_version=SL_PROTO_VERSION,
             trainer_name=self.trainer_name_words,
@@ -535,7 +541,11 @@ class SimulatedRomInstance:
             partner_last_recv_seq=self.partner_last_recv_seq,
             room_code=self._effective_room_code(),
         )
-        self._send_packet(hs, SL_PKT_HANDSHAKE)
+        sent = self._send_packet(hs, SL_PKT_HANDSHAKE)
+        self._handshake_pending = not sent
+        if sent:
+            self.handshakes_sent += 1
+        return sent
 
     def _send_party_update(self) -> None:
         party_records = [self.local_roster[pid] for pid in self.local_party_pids if pid in self.local_roster]
@@ -690,34 +700,35 @@ class SimulatedRomInstance:
             self.relay_connected = False
             self.partner_online = False
             self._last_bridge_flags = 0
+            self._handshake_pending = False
             return
 
         hdr = MailboxHeader.unpack(self._mm[:SL_MAILBOX_HEADER_SIZE])
+        bridge_synced = hdr.bridge_ack_gen == hdr.session_gen
+        eff_bridge_flags = hdr.bridge_flags if bridge_synced else 0
+        eff_room_code = hdr.room_code if bridge_synced else ""
 
         # Mirror C ROM SoulLink_FrameUpdate room-change detection:
         # reset partner state, flush RX via SoulLinkTransport_FlushRx(), and
         # emit a fresh HANDSHAKE once bridgeFlags reports RELAY_CONNECTED.
         room_changed = False
-        if hdr.room_code and hdr.room_code != self.room_code:
+        if eff_room_code and eff_room_code != self.room_code:
             room_changed = True
             if self.room_code:
                 self.reset_partner_session_state()
                 self.flush_rx()
-            self.room_code = hdr.room_code
+            self.room_code = eff_room_code
 
-        if hdr.bridge_flags != self._last_bridge_flags:
+        if eff_bridge_flags != self._last_bridge_flags:
             prev_relay = self.relay_connected
             prev_partner = self.partner_online
-            self.relay_connected = bool(hdr.bridge_flags & SL_BRIDGE_FLAG_RELAY_CONNECTED)
-            self.partner_online = bool(hdr.bridge_flags & SL_BRIDGE_FLAG_PARTNER_ONLINE)
-            self._last_bridge_flags = hdr.bridge_flags
+            self.relay_connected = bool(eff_bridge_flags & SL_BRIDGE_FLAG_RELAY_CONNECTED)
+            self.partner_online = bool(eff_bridge_flags & SL_BRIDGE_FLAG_PARTNER_ONLINE)
+            self._last_bridge_flags = eff_bridge_flags
             if not self.relay_connected:
                 self._handshaked_this_link = False
                 self._sent_handshake_to_partner = False
-            if (not prev_relay or room_changed) and self.relay_connected:
-                self._handshaked_this_link = True
-                self._sent_handshake_to_partner = False
-                self._send_handshake()
+                self._handshake_pending = False
             if not prev_partner and self.partner_online:
                 self._handshaked_this_link = True
                 self._sent_handshake_to_partner = True
@@ -725,7 +736,11 @@ class SimulatedRomInstance:
                 if len(self.local_roster) > 0:
                     self._send_full_snapshot()
                     self._send_party_update()
-        elif room_changed and self.relay_connected:
+            elif (not prev_relay or room_changed or self._handshake_pending) and self.relay_connected:
+                self._handshaked_this_link = True
+                self._sent_handshake_to_partner = False
+                self._send_handshake()
+        elif (room_changed or self._handshake_pending) and self.relay_connected:
             self._handshaked_this_link = True
             self._sent_handshake_to_partner = False
             self._send_handshake()
@@ -2356,10 +2371,29 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 timeout=4.0,
             )
 
-            # Verify txReadIdx is consistent with post-reset txWriteIdx (never corrupted to pre-reset offset)
+            # Wait with a bounded deadline for Bridge A to finish draining any TX
+            # packets enqueued during the final resync tick (without ticking ROM A
+            # into producing more TX), and log pending indices/bytes on timeout.
+            drain_deadline = asyncio.get_running_loop().time() + 2.0
             tx_read_after = rom_a._read_u32(SL_MB_OFF_TX_READ_IDX)
             tx_write_after = rom_a._read_u32(SL_MB_OFF_TX_WRITE_IDX)
-            self.assertEqual(tx_read_after, tx_write_after)
+            while tx_read_after != tx_write_after:
+                if asyncio.get_running_loop().time() >= drain_deadline:
+                    break
+                await asyncio.sleep(0.01)
+                tx_read_after = rom_a._read_u32(SL_MB_OFF_TX_READ_IDX)
+                tx_write_after = rom_a._read_u32(SL_MB_OFF_TX_WRITE_IDX)
+
+            # Verify txReadIdx is consistent with post-reset txWriteIdx (never corrupted to pre-reset offset)
+            self.assertEqual(
+                tx_read_after,
+                tx_write_after,
+                f"TX ring did not drain within 2.0s after resync: "
+                f"tx_read={tx_read_after}, tx_write={tx_write_after}, "
+                f"pending_bytes={ring_used(tx_write_after, tx_read_after)}, "
+                f"session_gen={rom_a._read_u32(SL_MB_OFF_SESSION_GEN)}, "
+                f"bridge_ack_gen={rom_a._read_u32(SL_MB_OFF_BRIDGE_ACK_GEN)}",
+            )
 
             # Also unit-test the exact guard inside _drain_tx_from_mailbox directly:
             # write a 48-byte frame at txBuf[0..48], bump sessionGen mid-send, assert txReadIdx stays 0!
@@ -4014,6 +4048,171 @@ dofile(script_path)
             self.assertEqual(flushed, 1)
             self.assertEqual(conc_backend.read_u32(SL_MB_OFF_RX_WRITE_IDX), 200 + len(staged_frame))
             conc_backend.detach()
+        finally:
+            backend.detach()
+            rom_a.close()
+
+    async def test_room_change_retried_handshake_lifts_bridge_fence(self) -> None:
+        """M1: full TX ring on room change retries HANDSHAKE after drain, clearing _awaiting_room_handshake and resuming RX."""
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "m1_mb_a.bin",
+            save_path=self.tmp / "m1_save_a.json",
+            trainer_id=0xA5000001,
+            trainer_name="GOLD",
+            room_code="room-A",
+        )
+        backend = MmapFileBackend(self.tmp / "m1_mb_a.bin")
+        self.addCleanup(backend.detach)
+        try:
+            # Active synced session on room-A with relay connected
+            rom_a._write_u32(SL_MB_OFF_BRIDGE_ACK_GEN, rom_a.session_gen)
+            rom_a._write_u32(SL_MB_OFF_BRIDGE_FLAGS, SL_BRIDGE_FLAG_RELAY_CONNECTED)
+            rom_a.tick()
+            self.assertEqual(rom_a.handshakes_sent, 1)
+
+            # Fill TX ring with stale room-A frames so a 56-byte HANDSHAKE cannot fit
+            filler = MonEventPayload(
+                event_seq=1,
+                event_type=SL_EVENT_UPDATED,
+                revision=1,
+                mon=SoulLinkMonRecord(personality=0x1111, ot_id=rom_a.trainer_id, species=25),
+            )
+            while rom_a._send_packet(filler, SL_PKT_MON_EVENT):
+                pass
+            tx_w = rom_a._read_u32(SL_MB_OFF_TX_WRITE_IDX)
+            tx_r = rom_a._read_u32(SL_MB_OFF_TX_READ_IDX)
+            self.assertLess(ring_free(tx_w, tx_r, SL_MAILBOX_RING_SIZE), SL_PKT_HEADER_SIZE + 48)
+
+            # Reattach bridge on room-B: sets roomCode="room-B" and fences TX/RX
+            bridge = SoulLinkBridge(
+                backend=backend,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room="room-B",
+                poll_interval=0.005,
+            )
+            self.assertTrue(backend.attach())
+            bridge._on_attach()
+            self.assertEqual(bridge._awaiting_room_handshake, "room-B")
+
+            # Stage a new-room RX frame that must stay held while fenced
+            staged_rx = pack_packet(
+                RelayStatusPayload(connected_to_relay=1, partner_online=1, peer_count=2),
+                pkt_type=SL_PKT_RELAY_STATUS,
+                seq=1,
+            )
+            bridge._queue_rx_frame(staged_rx)
+
+            # Keep bridgeFlags identical (RELAY_CONNECTED) so flags do NOT change across ticks
+            backend.write_u32(SL_MB_OFF_BRIDGE_FLAGS, SL_BRIDGE_FLAG_RELAY_CONNECTED)
+
+            # Tick 1: ROM sees room-B, resets partner state, tries HANDSHAKE -> fails (TX full!), sets _handshake_pending
+            rom_a.tick()
+            self.assertEqual(rom_a.room_code, "room-B")
+            self.assertTrue(rom_a._handshake_pending)
+            self.assertEqual(rom_a.handshakes_sent, 1)
+            self.assertEqual(bridge._flush_rx_to_mailbox(), 0)
+
+            # Bridge drains and discards stale pre-switch TX frames, freeing TX ring space
+            sent_frames: list[bytes] = []
+
+            async def _capture_send(frame: bytes) -> bool:
+                sent_frames.append(frame)
+                return True
+
+            bridge._relay_connected = True
+            bridge._send_tcp_frame = _capture_send  # type: ignore[method-assign]
+            self.assertEqual(await bridge._drain_tx_from_mailbox(), 0)
+            self.assertEqual(bridge._awaiting_room_handshake, "room-B")
+            self.assertEqual(sent_frames, [])
+
+            # Tick 2: bridgeFlags and roomCode are UNCHANGED, yet ROM retries pending HANDSHAKE!
+            rom_a.tick()
+            self.assertFalse(rom_a._handshake_pending)
+            self.assertEqual(rom_a.handshakes_sent, 2)
+
+            # Bridge drains the retried room-B HANDSHAKE -> fence lifts and held RX flushes!
+            forwarded = await bridge._drain_tx_from_mailbox()
+            self.assertEqual(forwarded, 1)
+            self.assertIsNone(bridge._awaiting_room_handshake)
+            self.assertEqual(len(sent_frames), 1)
+            hdr, payload = unpack_packet(sent_frames[0])
+            self.assertEqual(hdr.pkt_type, SL_PKT_HANDSHAKE)
+            assert isinstance(payload, HandshakePayload)
+            self.assertEqual(payload.room_code, "room-B")
+
+            flushed = bridge._flush_rx_to_mailbox()
+            self.assertEqual(flushed, 1)
+            rom_a.tick()
+            self.assertTrue(rom_a.partner_online)
+        finally:
+            backend.detach()
+            rom_a.close()
+
+    async def test_new_game_first_save_before_bridge_ack_gen_blocks_stale_rx(self) -> None:
+        """C4: New Game reaching first save before bridge ACKs new sessionGen refuses stale RX bytes."""
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "c4_mb_a.bin",
+            save_path=self.tmp / "c4_save_a.json",
+            trainer_id=0xA6000001,
+            trainer_name="GOLD",
+            room_code="room-old",
+        )
+        backend = MmapFileBackend(self.tmp / "c4_mb_a.bin")
+        self.addCleanup(backend.detach)
+        try:
+            # Old session active: bridgeAckGen == sessionGen (1) and stale partner MON_EVENT sitting in rxBuf
+            self.assertTrue(backend.attach())
+            backend.write_u32(SL_MB_OFF_BRIDGE_ACK_GEN, rom_a.session_gen)
+            backend.write_u32(
+                SL_MB_OFF_BRIDGE_FLAGS,
+                SL_BRIDGE_FLAG_RELAY_CONNECTED | SL_BRIDGE_FLAG_PARTNER_ONLINE,
+            )
+            stale_pid = 0xDEADBEEF
+            stale_frame = pack_packet(
+                MonEventPayload(
+                    event_seq=1,
+                    event_type=SL_EVENT_CAUGHT,
+                    revision=1,
+                    mon=SoulLinkMonRecord(personality=stale_pid, ot_id=0xBBBB0001, species=150),
+                ),
+                pkt_type=SL_PKT_MON_EVENT,
+                seq=1,
+            )
+            backend.write_rx_bytes(0, stale_frame, SL_MAILBOX_RING_SIZE)
+            backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, len(stale_frame))
+
+            # ROM starts New Game (bumps sessionGen 1 -> 2, zeroes rxReadIdx) while bridge is STOPPED
+            rom_a.start_new_game(preserve_bridge_fields=True)
+            self.assertEqual(rom_a._read_u32(SL_MB_OFF_SESSION_GEN), 2)
+            self.assertEqual(rom_a._read_u32(SL_MB_OFF_BRIDGE_ACK_GEN), 1)
+            self.assertEqual(rom_a._read_u32(SL_MB_OFF_RX_WRITE_IDX), len(stale_frame))
+
+            # Player reaches FIRST SAVE before bridge restarts/ACKs sessionGen=2!
+            rom_a.save_loaded = True
+            rom_a.trainer_id = 0xA6000002
+            rom_a.tick()
+            rom_a.tick()
+
+            # Stale RX frame MUST NOT have been consumed, and stale bridgeFlags/partner must be masked!
+            self.assertEqual(rom_a._read_u32(SL_MB_OFF_RX_READ_IDX), 0)
+            self.assertNotIn(stale_pid, rom_a.partner_roster)
+            self.assertFalse(rom_a.relay_connected)
+            self.assertFalse(rom_a.partner_online)
+
+            # Now bridge starts up, detects sessionGen=2 != bridgeAckGen=1, clears rxWriteIdx=0, and publishes bridgeAckGen=2
+            bridge = SoulLinkBridge(
+                backend=backend,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room="room-new",
+            )
+            bridge._on_attach()
+            self.assertEqual(backend.read_u32(SL_MB_OFF_RX_WRITE_IDX), 0)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_BRIDGE_ACK_GEN), 2)
+            rom_a.tick()
+            self.assertEqual(rom_a.room_code, "room-new")
+            self.assertNotIn(stale_pid, rom_a.partner_roster)
         finally:
             backend.detach()
             rom_a.close()
