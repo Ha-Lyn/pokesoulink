@@ -197,6 +197,7 @@ void BattleSetup_InitFromSaveData(BattleSetup *setup, FieldSystem *fieldSystem, 
     BOOL forceNite;
     BattleBg battle_bg;
 
+    SoulLink_SetBattleActive(TRUE);
     profile = Save_PlayerData_GetProfile(saveData);
     party = SaveArray_Party_Get(saveData);
     bag = Save_Bag_Get(saveData);

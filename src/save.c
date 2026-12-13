@@ -174,6 +174,7 @@ BOOL SaveData_TryLoadOnContinue(SaveData *saveData) {
         Save_CheckFrontierData(saveData, &err1, &err2);
         Save_ResetPCBoxModifiedFlags(saveData);
         SoulLink_OnSaveLoaded(saveData);
+        SoulLink_OnContinueLoaded(saveData);
         return TRUE;
     }
     return FALSE;

@@ -388,7 +388,7 @@ void Battle_BattleExit(OverlayManager *man) {
     int i;
 
     setup->randSeed = battleSystem->randTemp;
-    if ((setup->battleType & (BATTLE_TYPE_LINK | BATTLE_TYPE_FRONTIER | BATTLE_TYPE_TUTORIAL | BATTLE_TYPE_PAL_PARK)) != 0) {
+    if ((setup->battleType & (BATTLE_TYPE_LINK | BATTLE_TYPE_FRONTIER | BATTLE_TYPE_TUTORIAL)) != 0) {
         SoulLink_SetBattleActive(FALSE);
     }
     setup->battleSpecial = battleSystem->battleSpecial;

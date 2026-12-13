@@ -26,6 +26,7 @@
 
 #define SL_SAVE_FLAG_PARTNER_REWIND_PENDING 0x0001u
 #define SL_SAVE_FLAG_INITIAL_LINK_DONE      0x0002u
+#define SL_SAVE_FLAG_LINK_REWIND_PENDING    0x0004u
 
 enum SoulLinkPacketType {
     SL_PKT_HANDSHAKE      = 1,
@@ -86,6 +87,8 @@ enum SoulLinkPairState {
     SL_PAIR_RELEASED       = 3,
     SL_PAIR_EXCESS_RELEASE = 4
 };
+
+#define SL_PAIR_FLAG_LOCAL_DEATH_PENDING 0x01u
 
 typedef struct SoulLinkPair {
     /* 0x00 */ u32 localPersonality;
@@ -213,6 +216,7 @@ void SoulLinkSave_Init(SoulLinkSaveData *data);
 void SoulLink_Init(SaveData *saveData);
 void SoulLink_OnNewGame(void);
 void SoulLink_OnSaveLoaded(SaveData *saveData);
+void SoulLink_OnContinueLoaded(SaveData *saveData);
 void SoulLink_OnSaveWritten(SaveData *saveData);
 BOOL SoulLink_FlushSave(SaveData *saveData);
 void SoulLink_FrameUpdate(SaveData *saveData);
