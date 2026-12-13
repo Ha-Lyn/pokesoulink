@@ -74,6 +74,7 @@ BOOL PCBox_Init(OverlayManager *manager, int *state) {
     work->selectedSlot = PC_BOX_SLOT_NONE;
     work->returnCursorPos = 0;
     work->nextState = PC_BOX_STATE_START;
+    SoulLink_SetPCBoxActive(TRUE);
     return TRUE;
 }
 
@@ -92,6 +93,7 @@ BOOL PCBox_Exit(OverlayManager *manager, int *state) {
     PCStorage_SetActiveBox(work->storage, work->activeBox);
     OverlayManager_FreeData(manager);
     Heap_Destroy(HEAP_ID_9);
+    SoulLink_SetPCBoxActive(FALSE);
     return TRUE;
 }
 

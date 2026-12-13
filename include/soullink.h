@@ -13,14 +13,19 @@
 #define SOULLINK_MAX_PAYLOAD        512u
 #define SOULLINK_ROOM_CODE_LEN       16u
 #define SOULLINK_ROOM_CODE_MAX_CHARS 15u
-#define SOULLINK_MAX_TRACKED_MONS   128u
-#define SOULLINK_OUTBOX_CAPACITY    32u
-#define SOULLINK_SNAPSHOT_CHUNK_MAX 12u
+#define SOULLINK_MAX_TRACKED_MONS    128u
+#define SOULLINK_OUTBOX_CAPACITY     32u
+#define SOULLINK_SNAPSHOT_CHUNK_MAX  12u
+#define SOULLINK_MAX_PAIRS           80u
+#define SOULLINK_LINK_SYNC_CHUNK_MAX 20u
 
-#define SOULLINK_SAVE_MAGIC         0x534C5356u // "SLSV"
-#define SOULLINK_SAVE_VERSION       1u
+#define SOULLINK_SAVE_MAGIC          0x534C5356u // "SLSV"
+#define SOULLINK_SAVE_VERSION_V1     1u
+#define SOULLINK_SAVE_VERSION        2u
+#define SOULLINK_SAVE_V1_SIZE        0x26D0u
 
 #define SL_SAVE_FLAG_PARTNER_REWIND_PENDING 0x0001u
+#define SL_SAVE_FLAG_INITIAL_LINK_DONE      0x0002u
 
 enum SoulLinkPacketType {
     SL_PKT_HANDSHAKE      = 1,
@@ -29,11 +34,14 @@ enum SoulLinkPacketType {
     SL_PKT_MON_EVENT      = 4,
     SL_PKT_ACK            = 5,
     SL_PKT_HEARTBEAT      = 6,
-    SL_PKT_RELAY_STATUS   = 7
+    SL_PKT_RELAY_STATUS   = 7,
+    SL_PKT_LINK_SYNC      = 8
 };
 
-#define SL_PKT_FLAG_NEEDS_ACK       0x01u
-#define SL_SNAPSHOT_FLAG_LAST_CHUNK 0x01u
+#define SL_PKT_FLAG_NEEDS_ACK          0x01u
+#define SL_SNAPSHOT_FLAG_LAST_CHUNK    0x01u
+#define SL_LINK_SYNC_FLAG_LAST_CHUNK   0x01u
+#define SL_LINK_SYNC_FLAG_INITIAL_LINK 0x02u
 
 typedef struct SoulLinkPacketHeader {
     /* 0x00 */ u16 magic;
@@ -66,8 +74,28 @@ enum SoulLinkMonEventType {
 #define SL_MON_FLAG_GENDER_SHIFT 5u
 #define SL_MON_FLAG_GENDER_MASK  0x0060u
 #define SL_MON_FLAG_IS_EGG       0x0080u
-#define SL_MON_FLAG_IS_SHINY     0x0100u
-#define SL_MON_FLAG_IS_DEAD      0x0200u
+#define SL_MON_FLAG_IS_SHINY        0x0100u
+#define SL_MON_FLAG_IS_DEAD         0x0200u
+#define SL_MON_FLAG_PENDING_DEATH   0x0400u
+#define SL_MON_FLAG_PENDING_RELEASE 0x0800u
+
+enum SoulLinkPairState {
+    SL_PAIR_NONE           = 0,
+    SL_PAIR_ACTIVE         = 1,
+    SL_PAIR_DEAD           = 2,
+    SL_PAIR_RELEASED       = 3,
+    SL_PAIR_EXCESS_RELEASE = 4
+};
+
+typedef struct SoulLinkPair {
+    /* 0x00 */ u32 localPersonality;
+    /* 0x04 */ u32 localOtId;
+    /* 0x08 */ u32 partnerPersonality;
+    /* 0x0C */ u32 partnerOtId;
+    /* 0x10 */ u16 linkId;
+    /* 0x12 */ u8  state;
+    /* 0x13 */ u8  flags;
+} SoulLinkPair; // 20 bytes
 
 typedef struct SoulLinkMonRecord {
     /* 0x00 */ u32 personality;
@@ -139,6 +167,16 @@ typedef struct SoulLinkPayloadRelayStatus {
     /* 0x02 */ u16 peerCount;
 } SoulLinkPayloadRelayStatus; // 4 bytes
 
+typedef struct SoulLinkPayloadLinkSyncHeader {
+    /* 0x00 */ u32 linkRevision;
+    /* 0x04 */ u32 leaderTrainerId;
+    /* 0x08 */ u16 totalEntries;
+    /* 0x0A */ u16 startIndex;
+    /* 0x0C */ u8  count;
+    /* 0x0D */ u8  flags;
+    /* 0x0E */ u16 pad;
+} SoulLinkPayloadLinkSyncHeader; // 16 bytes
+
 typedef struct SoulLinkSaveData {
     /* 0x0000 */ u32  magic;
     /* 0x0004 */ u16  version;
@@ -163,7 +201,11 @@ typedef struct SoulLinkSaveData {
     /* 0x01D0 */ SoulLinkMonRecord localMons[SOULLINK_MAX_TRACKED_MONS];
     /* 0x11D0 */ SoulLinkMonRecord partnerMons[SOULLINK_MAX_TRACKED_MONS];
     /* 0x21D0 */ SoulLinkPayloadMonEvent outbox[SOULLINK_OUTBOX_CAPACITY];
-} SoulLinkSaveData; // 0x26D0 (9936) bytes <= 0x2F00
+    /* 0x26D0 */ u16  pairCount;
+    /* 0x26D2 */ u16  nextLinkId;
+    /* 0x26D4 */ u32  linkRevision;
+    /* 0x26D8 */ SoulLinkPair pairs[SOULLINK_MAX_PAIRS];
+} SoulLinkSaveData; // 0x2D18 (11544) bytes <= 0x2F00
 
 u32 SoulLinkSave_sizeof(void);
 void SoulLinkSave_Init(SoulLinkSaveData *data);
@@ -179,6 +221,9 @@ void SoulLink_OnMonCaught(SaveData *saveData, Pokemon *mon, BOOL sentToBox, u8 p
 void SoulLink_OnBattleMonFainted(SaveData *saveData, Pokemon *battleMon);
 void SoulLink_OnMonReleased(SaveData *saveData, BoxPokemon *boxMon);
 void SoulLink_OnMonMovedPC(SaveData *saveData, BoxPokemon *boxMon, BOOL toParty, u8 boxIdx, u8 slotIdx);
+void SoulLink_SetBattleActive(BOOL active);
+void SoulLink_OnBattleEnded(SaveData *saveData);
+void SoulLink_SetPCBoxActive(BOOL active);
 
 const SoulLinkSaveData *SoulLink_GetSaveData(void);
 BOOL SoulLink_IsRelayConnected(void);

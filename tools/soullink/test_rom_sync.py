@@ -96,6 +96,19 @@ static void SoulLink_SendAck(u16 seq) { ack = seq; }
             "BeginFullSync",
             "StepSnapshotTransfer",
             "UpdatePartnerPartyFromEvent",
+            "NextRand",
+            "IsMonLinkEligible",
+            "FindPairByLocal",
+            "FindPairByPartner",
+            "IsLinkLeader",
+            "AllocLinkId",
+            "MarkLocalMonPendingDeath",
+            "OnPartnerMonDied",
+            "OnLocalMonDied",
+            "BeginLinkSync",
+            "StepLinkSyncTransfer",
+            "EvaluateLinks",
+            "HandleLinkSync",
             "HandleFullSnapshot",
             "HandleMonEvent",
             "HandleHandshake",
@@ -201,6 +214,19 @@ static void SoulLink_SendAck(u16 seq) { lastAck = seq; }
             "OutboxPush",
             "OutboxAckUpTo",
             "UpdatePartnerPartyFromEvent",
+            "NextRand",
+            "IsMonLinkEligible",
+            "FindPairByLocal",
+            "FindPairByPartner",
+            "IsLinkLeader",
+            "AllocLinkId",
+            "MarkLocalMonPendingDeath",
+            "OnPartnerMonDied",
+            "OnLocalMonDied",
+            "BeginLinkSync",
+            "StepLinkSyncTransfer",
+            "EvaluateLinks",
+            "HandleLinkSync",
             "HandleFullSnapshot",
             "HandleMonEvent",
             "HandleHandshake",
@@ -481,6 +507,7 @@ static BOOL SoulLink_RecordFromPartyMon(
     return FALSE;
 }
 static void SoulLink_EmitLocalEvent(u8 t, const SoulLinkMonRecord *m) { (void)t; (void)m; }
+static void SoulLink_ProcessPendingActions(SaveData *s) { (void)s; }
 """
         )
         for name in (
@@ -495,6 +522,18 @@ static void SoulLink_EmitLocalEvent(u8 t, const SoulLinkMonRecord *m) { (void)t;
             "BeginFullSync",
             "StepSnapshotTransfer",
             "SendHeartbeat",
+            "NextRand",
+            "IsMonLinkEligible",
+            "FindPairByLocal",
+            "FindPairByPartner",
+            "IsLinkLeader",
+            "AllocLinkId",
+            "MarkLocalMonPendingDeath",
+            "OnPartnerMonDied",
+            "OnLocalMonDied",
+            "BeginLinkSync",
+            "StepLinkSyncTransfer",
+            "EvaluateLinks",
             "ScanLocalParty",
         ):
             code += _extract_static_fn(source, name)
@@ -732,6 +771,19 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             "BeginFullSync",
             "StepSnapshotTransfer",
             "UpdatePartnerPartyFromEvent",
+            "NextRand",
+            "IsMonLinkEligible",
+            "FindPairByLocal",
+            "FindPairByPartner",
+            "IsLinkLeader",
+            "AllocLinkId",
+            "MarkLocalMonPendingDeath",
+            "OnPartnerMonDied",
+            "OnLocalMonDied",
+            "BeginLinkSync",
+            "StepLinkSyncTransfer",
+            "EvaluateLinks",
+            "HandleLinkSync",
             "HandleFullSnapshot",
             "HandleMonEvent",
         ):
@@ -978,3 +1030,465 @@ int main(void) {
 }
 """
         _compile_and_run(code, "flash_recovery")
+
+    def _linking_and_actions_harness(self) -> str:
+        source, types, runtime = self._soullink_base_harness()
+        code = (
+            r"""
+#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef int16_t s16;
+typedef uint32_t u32;
+typedef int BOOL;
+enum {
+    FALSE = 0,
+    TRUE = 1,
+    PLAYER_NAME_LENGTH = 7,
+    PARTY_SIZE = 6,
+    NUM_BOXES = 2,
+    MONS_PER_BOX = 4,
+    SPECIES_NONE = 0,
+    MON_DATA_SPECIES = 1,
+    MON_DATA_PERSONALITY = 2,
+    MON_DATA_OT_ID = 3,
+    MON_DATA_HELD_ITEM = 4,
+    MON_DATA_MET_LOCATION = 5,
+    MON_DATA_HP = 6,
+    MON_DATA_MAX_HP = 7,
+    MON_DATA_STATUS = 8,
+    MON_DATA_LEVEL = 9,
+    MON_DATA_FORM = 10,
+    MON_DATA_IS_EGG = 11,
+    MON_DATA_GENDER = 12
+};
+typedef struct BoxPokemon {
+    u32 personality;
+    u32 otId;
+    u16 species;
+    u8 level;
+    u8 isEgg;
+} BoxPokemon;
+typedef struct Pokemon {
+    BoxPokemon box;
+    u16 hp;
+    u16 maxHp;
+    u32 status;
+} Pokemon;
+typedef struct Party {
+    int count;
+    Pokemon mons[PARTY_SIZE];
+} Party;
+typedef struct PCStorage {
+    BoxPokemon boxes[NUM_BOXES][MONS_PER_BOX];
+} PCStorage;
+typedef struct SaveData {
+    struct { BOOL waitingAsync; } asyncWriteMan;
+    Party party;
+    PCStorage pc;
+} SaveData;
+#define MI_CpuClear8(dst,n) memset(dst,0,n)
+#define MI_CpuCopy8(src,dst,n) memcpy(dst,src,n)
+static Party *SaveArray_Party_Get(SaveData *s) { return &s->party; }
+static PCStorage *SaveArray_PCStorage_Get(SaveData *s) { return &s->pc; }
+static int Party_GetCount(const Party *p) { return p->count; }
+static Pokemon *Party_GetMonByIndex(Party *p, int i) { return (i >= 0 && i < p->count) ? &p->mons[i] : NULL; }
+static BOOL Party_AddMon(Party *p, const Pokemon *m) {
+    if (p->count >= PARTY_SIZE) return FALSE;
+    p->mons[p->count++] = *m;
+    return TRUE;
+}
+static BOOL Party_RemoveMon(Party *p, int slot) {
+    int i;
+    if (slot < 0 || slot >= p->count) return FALSE;
+    for (i = slot; i < p->count - 1; i++) p->mons[i] = p->mons[i + 1];
+    memset(&p->mons[p->count - 1], 0, sizeof(Pokemon));
+    p->count--;
+    return TRUE;
+}
+static BoxPokemon *PCStorage_GetMonByIndexPair(PCStorage *pc, u32 b, u32 s) {
+    return (b < NUM_BOXES && s < MONS_PER_BOX) ? &pc->boxes[b][s] : NULL;
+}
+static void PCStorage_DeleteBoxMonByIndexPair(PCStorage *pc, u32 b, u32 s) {
+    if (b < NUM_BOXES && s < MONS_PER_BOX) memset(&pc->boxes[b][s], 0, sizeof(BoxPokemon));
+}
+static void ZeroMonData(Pokemon *m) { memset(m, 0, sizeof(Pokemon)); }
+static void CopyBoxPokemonToPokemon(const BoxPokemon *src, Pokemon *dst) {
+    memset(dst, 0, sizeof(Pokemon));
+    dst->box = *src;
+    dst->hp = 20;
+    dst->maxHp = 20;
+}
+static BOOL AcquireMonLock(Pokemon *m) { (void)m; return FALSE; }
+static void ReleaseMonLock(Pokemon *m, BOOL l) { (void)m; (void)l; }
+static u32 CalcShininessByOtIdAndPersonality(u32 o, u32 p) { (void)o; (void)p; return 0; }
+static u32 GetBoxMonData(const BoxPokemon *m, int attr, void *unused) {
+    (void)unused;
+    switch (attr) {
+    case MON_DATA_SPECIES: return m->species;
+    case MON_DATA_PERSONALITY: return m->personality;
+    case MON_DATA_OT_ID: return m->otId;
+    case MON_DATA_LEVEL: return m->level;
+    case MON_DATA_IS_EGG: return m->isEgg;
+    default: return 0u;
+    }
+}
+static u32 GetMonData(const Pokemon *m, int attr, void *unused) {
+    (void)unused;
+    switch (attr) {
+    case MON_DATA_HP: return m->hp;
+    case MON_DATA_MAX_HP: return m->maxHp;
+    case MON_DATA_STATUS: return m->status;
+    default: return GetBoxMonData(&m->box, attr, NULL);
+    }
+}
+static void SetMonData(Pokemon *m, int attr, const void *val) {
+    if (attr == MON_DATA_HP) m->hp = (u16)(*(const u32 *)val);
+    else if (attr == MON_DATA_STATUS) m->status = *(const u32 *)val;
+}
+"""
+            + types
+            + runtime
+            + r"""
+} SoulLinkRuntimeState;
+static SoulLinkRuntimeState sSoulLinkState;
+static Pokemon sSoulLinkScratchMon;
+static u8 gTxLogType[32];
+static u16 gTxLogLen[32];
+static u8 gTxLogBuf[32][SOULLINK_MAX_PAYLOAD];
+static int gTxCount = 0;
+static void SoulLink_MarkDirty(void) { sSoulLinkState.saveDirty = TRUE; }
+static void SoulLink_FlushRamStateIfDirty(void) {}
+static BOOL SoulLink_SendPartyUpdate(void) { return TRUE; }
+static void SoulLink_SendAck(u16 seq) { (void)seq; }
+static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void *payload, u16 len) {
+    (void)flags; (void)seq;
+    if (gTxCount < 32 && len <= SOULLINK_MAX_PAYLOAD) {
+        gTxLogType[gTxCount] = type;
+        gTxLogLen[gTxCount] = len;
+        memcpy(gTxLogBuf[gTxCount], payload, len);
+        gTxCount++;
+    }
+    return TRUE;
+}
+"""
+        )
+        for name in (
+            "AllocTxSeq",
+            "AllocEventSeq",
+            "PrevEventSeq",
+            "FindMonIndex",
+            "UpsertMon",
+            "RecordFromPartyMon",
+            "OutboxPush",
+            "EmitLocalEvent",
+            "UpdatePartnerPartyFromEvent",
+            "NextRand",
+            "IsMonLinkEligible",
+            "FindPairByLocal",
+            "FindPairByPartner",
+            "IsLinkLeader",
+            "AllocLinkId",
+            "MarkLocalMonPendingDeath",
+            "OnPartnerMonDied",
+            "OnLocalMonDied",
+            "BeginLinkSync",
+            "StepLinkSyncTransfer",
+            "EvaluateLinks",
+            "HandleLinkSync",
+            "HandleMonEvent",
+            "TryPromoteAlivePCMonToParty",
+            "DeleteLocalMonFromGame",
+            "RefreshLocalPartySnapshot",
+            "ProcessPendingActions",
+            "CopyValidatedSave",
+        ):
+            code += _extract_static_fn(source, name)
+        for sig in (
+            "void SoulLinkSave_Init(SoulLinkSaveData *data) {",
+            "void SoulLink_SetBattleActive(BOOL active) {",
+            "void SoulLink_OnBattleEnded(SaveData *saveData) {",
+            "void SoulLink_SetPCBoxActive(BOOL active) {",
+        ):
+            code += _extract_public_fn(source, sig)
+        return code
+
+    def test_starter_link_and_subsequent_catch_autolink(self) -> None:
+        code = self._linking_and_actions_harness() + r"""
+static SoulLinkMonRecord make_mon(u32 pid, u32 ot, u16 species, u8 loc, u16 flags) {
+    SoulLinkMonRecord r = {0};
+    r.personality = pid; r.otId = ot; r.species = species;
+    r.hp = 20; r.maxHp = 20; r.level = 5; r.location = loc; r.flags = flags;
+    return r;
+}
+int main(void) {
+    SoulLinkRuntimeState leader = {0}, follower = {0};
+    SoulLinkSave_Init(&leader.save);
+    SoulLinkSave_Init(&follower.save);
+    leader.initialized = leader.saveLoaded = leader.partnerOnline = TRUE;
+    follower.initialized = follower.saveLoaded = follower.partnerOnline = TRUE;
+    leader.committedSnapshotRev = follower.committedSnapshotRev = 1u;
+    leader.save.localTrainerId = 100u; leader.save.partnerTrainerId = 200u;
+    follower.save.localTrainerId = 200u; follower.save.partnerTrainerId = 100u;
+
+    /* Leader has 1 starter + 1 egg (egg must be ignored!); Follower has 1 starter */
+    leader.save.localMons[0] = make_mon(0xA1u, 100u, 155u, SL_LOC_PARTY, 0u);
+    leader.save.localMons[1] = make_mon(0xA9u, 100u, 175u, SL_LOC_PARTY, SL_MON_FLAG_IS_EGG);
+    leader.save.localMonCount = 2u;
+    leader.save.partnerMons[0] = make_mon(0xB1u, 200u, 158u, SL_LOC_PARTY, 0u);
+    leader.save.partnerMonCount = 1u;
+
+    follower.save.localMons[0] = make_mon(0xB1u, 200u, 158u, SL_LOC_PARTY, 0u);
+    follower.save.localMonCount = 1u;
+    follower.save.partnerMons[0] = make_mon(0xA1u, 100u, 155u, SL_LOC_PARTY, 0u);
+    follower.save.partnerMonCount = 1u;
+
+    /* 1) Initial 1v1 link on Leader -> sync to Follower */
+    sSoulLinkState = leader;
+    gTxCount = 0;
+    SoulLink_EvaluateLinks();
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) != 0u);
+    assert(sSoulLinkState.save.pairCount == 1u);
+    assert(sSoulLinkState.save.pairs[0].localPersonality == 0xA1u);
+    assert(sSoulLinkState.save.pairs[0].partnerPersonality == 0xB1u);
+    assert((sSoulLinkState.save.localMons[1].flags & SL_MON_FLAG_PENDING_RELEASE) == 0u);
+    SoulLink_StepLinkSyncTransfer();
+    assert(gTxCount == 1 && gTxLogType[0] == SL_PKT_LINK_SYNC);
+    leader = sSoulLinkState;
+
+    sSoulLinkState = follower;
+    SoulLink_HandleLinkSync(gTxLogBuf[0], gTxLogLen[0]);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) != 0u);
+    assert(sSoulLinkState.save.pairCount == 1u);
+    assert(sSoulLinkState.save.pairs[0].localPersonality == 0xB1u);
+    assert(sSoulLinkState.save.pairs[0].partnerPersonality == 0xA1u);
+    follower = sSoulLinkState;
+
+    /* 2) Leader catches a 2nd mon before Follower -> stays pending (NOT released!) */
+    sSoulLinkState = leader;
+    sSoulLinkState.save.localMons[2] = make_mon(0xA2u, 100u, 16u, SL_LOC_PARTY, 0u);
+    sSoulLinkState.save.localMonCount = 3u;
+    gTxCount = 0;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == 1u);
+    assert((sSoulLinkState.save.localMons[2].flags & SL_MON_FLAG_PENDING_RELEASE) == 0u);
+
+    /* 3) Follower catches a 2nd mon -> auto-linked in FIFO order! */
+    sSoulLinkState.save.partnerMons[1] = make_mon(0xB2u, 200u, 19u, SL_LOC_PARTY, 0u);
+    sSoulLinkState.save.partnerMonCount = 2u;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == 2u);
+    assert(sSoulLinkState.save.pairs[1].localPersonality == 0xA2u);
+    assert(sSoulLinkState.save.pairs[1].partnerPersonality == 0xB2u);
+    SoulLink_StepLinkSyncTransfer();
+    assert(gTxCount == 1 && gTxLogType[0] == SL_PKT_LINK_SYNC);
+
+    sSoulLinkState = follower;
+    sSoulLinkState.save.localMons[1] = make_mon(0xB2u, 200u, 19u, SL_LOC_PARTY, 0u);
+    sSoulLinkState.save.localMonCount = 2u;
+    SoulLink_HandleLinkSync(gTxLogBuf[0], gTxLogLen[0]);
+    assert(sSoulLinkState.save.pairCount == 2u);
+    assert(sSoulLinkState.save.pairs[1].localPersonality == 0xB2u);
+    assert(sSoulLinkState.save.pairs[1].partnerPersonality == 0xA2u);
+    return 0;
+}
+"""
+        _compile_and_run(code, "starter_autolink")
+
+    def test_initial_multi_mon_random_link_and_excess_release_with_party_protection(self) -> None:
+        code = self._linking_and_actions_harness() + r"""
+static SoulLinkMonRecord make_mon(u32 pid, u32 ot, u16 species, u8 loc) {
+    SoulLinkMonRecord r = {0};
+    r.personality = pid; r.otId = ot; r.species = species;
+    r.hp = 20; r.maxHp = 20; r.level = 10; r.location = loc;
+    return r;
+}
+static BoxPokemon make_box_mon(u32 pid, u32 ot, u16 species) {
+    BoxPokemon b = {0};
+    b.personality = pid; b.otId = ot; b.species = species; b.level = 10;
+    return b;
+}
+int main(void) {
+    SaveData save = {0};
+    int i, pendingRel = 0;
+
+    /* Follower (TID=200) has 4 mons (2 in party, 2 in PC), Leader (TID=100) has 2 mons */
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.committedSnapshotRev = 1u;
+    sSoulLinkState.save.localTrainerId = 100u;
+    sSoulLinkState.save.partnerTrainerId = 200u;
+    sSoulLinkState.save.localMons[0] = make_mon(0x101u, 100u, 155u, SL_LOC_PARTY);
+    sSoulLinkState.save.localMons[1] = make_mon(0x102u, 100u, 16u, SL_LOC_PARTY);
+    sSoulLinkState.save.localMonCount = 2u;
+    for (i = 0; i < 4; i++) {
+        sSoulLinkState.save.partnerMons[i] = make_mon(0x201u + (u32)i, 200u, (u16)(158 + i), i < 2 ? SL_LOC_PARTY : SL_LOC_PC_BOX);
+    }
+    sSoulLinkState.save.partnerMonCount = 4u;
+
+    gTxCount = 0;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == 2u);
+    SoulLink_StepLinkSyncTransfer();
+    assert(gTxCount == 1 && gTxLogType[0] == SL_PKT_LINK_SYNC);
+
+    /* Apply LINK_SYNC on Follower */
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.save.localTrainerId = 200u;
+    sSoulLinkState.save.partnerTrainerId = 100u;
+    for (i = 0; i < 4; i++) {
+        sSoulLinkState.save.localMons[i] = make_mon(0x201u + (u32)i, 200u, (u16)(158 + i), i < 2 ? SL_LOC_PARTY : SL_LOC_PC_BOX);
+    }
+    sSoulLinkState.save.localMonCount = 4u;
+    SoulLink_HandleLinkSync(gTxLogBuf[0], gTxLogLen[0]);
+    assert(sSoulLinkState.save.pairCount == 2u);
+
+    for (i = 0; i < 4; i++) {
+        if ((sSoulLinkState.save.localMons[i].flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) pendingRel++;
+    }
+    assert(pendingRel == 2);
+
+    /* Worst-case layout: put BOTH excess mons in Party and BOTH linked mons in PC Box! */
+    save.party.count = 0;
+    int boxSlot = 0;
+    for (i = 0; i < 4; i++) {
+        SoulLinkMonRecord *r = &sSoulLinkState.save.localMons[i];
+        if ((r->flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) {
+            Pokemon p = {0};
+            p.box = make_box_mon(r->personality, r->otId, r->species);
+            p.hp = 20; p.maxHp = 20;
+            Party_AddMon(&save.party, &p);
+        } else {
+            save.pc.boxes[0][boxSlot++] = make_box_mon(r->personality, r->otId, r->species);
+        }
+    }
+    assert(save.party.count == 2);
+
+    /* Execute pending releases: must promote a linked PC mon so party is NEVER empty! */
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.party.count == 1);
+    assert(SoulLink_FindPairByLocal(save.party.mons[0].box.personality, save.party.mons[0].box.otId) >= 0);
+    /* Remaining linked mon stays in PC, total alive mons in game == 2 */
+    int pcRemaining = 0;
+    for (i = 0; i < MONS_PER_BOX; i++) {
+        if (save.pc.boxes[0][i].species != SPECIES_NONE) pcRemaining++;
+    }
+    assert(pcRemaining == 1);
+    return 0;
+}
+"""
+        _compile_and_run(code, "multi_mon_excess")
+
+    def test_partner_faint_triggers_release_or_forced_hp0_and_defers_in_battle(self) -> None:
+        code = self._linking_and_actions_harness() + r"""
+static SoulLinkMonRecord make_mon(u32 pid, u32 ot, u16 species, u8 loc) {
+    SoulLinkMonRecord r = {0};
+    r.personality = pid; r.otId = ot; r.species = species;
+    r.hp = 35; r.maxHp = 35; r.level = 12; r.location = loc;
+    return r;
+}
+int main(void) {
+    SaveData save = {0};
+    SoulLinkPayloadMonEvent ev = {0};
+
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.save.localTrainerId = 100u;
+    sSoulLinkState.save.partnerTrainerId = 200u;
+    sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
+
+    /* Setup 3 linked pairs: A1 (party), A2 (PC box), A3 (party) */
+    sSoulLinkState.save.localMons[0] = make_mon(0xA1u, 100u, 155u, SL_LOC_PARTY);
+    sSoulLinkState.save.localMons[1] = make_mon(0xA2u, 100u, 16u, SL_LOC_PC_BOX);
+    sSoulLinkState.save.localMons[2] = make_mon(0xA3u, 100u, 19u, SL_LOC_PARTY);
+    sSoulLinkState.save.localMonCount = 3u;
+
+    sSoulLinkState.save.pairs[0] = (SoulLinkPair){ 0xA1u, 100u, 0xB1u, 200u, 1u, SL_PAIR_ACTIVE, 0u };
+    sSoulLinkState.save.pairs[1] = (SoulLinkPair){ 0xA2u, 100u, 0xB2u, 200u, 2u, SL_PAIR_ACTIVE, 0u };
+    sSoulLinkState.save.pairs[2] = (SoulLinkPair){ 0xA3u, 100u, 0xB3u, 200u, 3u, SL_PAIR_ACTIVE, 0u };
+    sSoulLinkState.save.pairCount = 3u;
+
+    save.party.mons[0] = (Pokemon){ .box = { 0xA1u, 100u, 155u, 12, 0 }, .hp = 35, .maxHp = 35 };
+    save.party.mons[1] = (Pokemon){ .box = { 0xA3u, 100u, 19u, 12, 0 }, .hp = 35, .maxHp = 35 };
+    save.party.count = 2;
+    save.pc.boxes[0][0] = (BoxPokemon){ 0xA2u, 100u, 16u, 12, 0 };
+
+    /* 1) Partner's B1 faints while local player is IN BATTLE -> must defer! */
+    SoulLink_SetBattleActive(TRUE);
+    ev.eventSeq = 1u; ev.eventType = SL_EV_FAINTED; ev.revision = 10u;
+    ev.mon = make_mon(0xB1u, 200u, 158u, SL_LOC_FAINTED_DEAD);
+    ev.mon.hp = 0u; ev.mon.flags = SL_MON_FLAG_IS_DEAD;
+    SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+    assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) != 0u);
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.party.count == 2 && save.party.mons[0].hp == 35);
+
+    /* Battle ends -> A1 is permanently released from Party (since A3 is still in Party)! */
+    SoulLink_OnBattleEnded(&save);
+    assert(save.party.count == 1);
+    assert(save.party.mons[0].box.personality == 0xA3u);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_RELEASED);
+
+    /* 2) Partner's B2 faints while PC Box UI is open -> defers until PC Box closes, then deletes from PC! */
+    SoulLink_SetPCBoxActive(TRUE);
+    ev.eventSeq = 2u; ev.revision = 11u;
+    ev.mon = make_mon(0xB2u, 200u, 161u, SL_LOC_FAINTED_DEAD);
+    ev.mon.hp = 0u; ev.mon.flags = SL_MON_FLAG_IS_DEAD;
+    SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.pc.boxes[0][0].species == 16u);
+    SoulLink_SetPCBoxActive(FALSE);
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.pc.boxes[0][0].species == SPECIES_NONE);
+    assert(sSoulLinkState.save.localMons[1].location == SL_LOC_RELEASED);
+
+    /* 3) Partner's B3 faints when A3 is the SOLE remaining Pokemon -> cannot empty party; forces HP=0 + IS_DEAD! */
+    ev.eventSeq = 3u; ev.revision = 12u;
+    ev.mon = make_mon(0xB3u, 200u, 163u, SL_LOC_FAINTED_DEAD);
+    ev.mon.hp = 0u; ev.mon.flags = SL_MON_FLAG_IS_DEAD;
+    SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.party.count == 1);
+    assert(save.party.mons[0].box.personality == 0xA3u);
+    assert(save.party.mons[0].hp == 0u);
+    assert((sSoulLinkState.save.localMons[2].flags & SL_MON_FLAG_IS_DEAD) != 0u);
+
+    /* Simulate PokeCenter heal -> enforcer immediately forces HP back to 0! */
+    save.party.mons[0].hp = 35u;
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.party.mons[0].hp == 0u);
+    return 0;
+}
+"""
+        _compile_and_run(code, "faint_actions")
+
+    def test_save_v1_to_v2_migration(self) -> None:
+        code = self._linking_and_actions_harness() + r"""
+int main(void) {
+    SoulLinkSaveData v1 = {0};
+    v1.magic = SOULLINK_SAVE_MAGIC;
+    v1.version = SOULLINK_SAVE_VERSION_V1;
+    v1.localTrainerId = 0x11223344u;
+    v1.partnerTrainerId = 0x55667788u;
+    v1.localMonCount = 1u;
+    v1.localMons[0].species = 155u;
+    v1.localMons[0].personality = 0xCAFEu;
+    v1.pairCount = 99u; /* garbage beyond v1 payload should be cleared */
+
+    SoulLink_CopyValidatedSave(&v1);
+    assert(sSoulLinkState.save.version == SOULLINK_SAVE_VERSION);
+    assert(sSoulLinkState.save.localTrainerId == 0x11223344u);
+    assert(sSoulLinkState.save.partnerTrainerId == 0x55667788u);
+    assert(sSoulLinkState.save.localMonCount == 1u);
+    assert(sSoulLinkState.save.localMons[0].personality == 0xCAFEu);
+    assert(sSoulLinkState.save.pairCount == 0u);
+    assert(sSoulLinkState.save.nextLinkId == 1u);
+    return 0;
+}
+"""
+        _compile_and_run(code, "save_v1_migration")
