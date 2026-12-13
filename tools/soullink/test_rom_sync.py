@@ -604,6 +604,14 @@ int main(void) {
     SoulLink_ScanLocalParty(&saveData);
     assert(sSoulLinkState.pendingBattleCatchCount == 0u);
     assert(gPartyScanRanPastGuard == 2);
+    /* Verify bridge-flag partner disconnect clears partnerSnapshotCommitted even before RELAY_STATUS */
+    sSoulLinkState.partnerOnline = 1u;
+    sSoulLinkState.lastBridgeFlags = SL_BRIDGE_FLAG_RELAY_CONNECTED | SL_BRIDGE_FLAG_PARTNER_ONLINE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    gPollBridgeFlags = SL_BRIDGE_FLAG_RELAY_CONNECTED;
+    SoulLink_FrameUpdate(&saveData);
+    assert(sSoulLinkState.partnerOnline == 0u);
+    assert(sSoulLinkState.partnerSnapshotCommitted == FALSE);
     return 0;
 }
 """
@@ -1238,6 +1246,7 @@ int main(void) {
     SoulLinkSave_Init(&follower.save);
     leader.initialized = leader.saveLoaded = leader.partnerOnline = leader.partnerSnapshotCommitted = TRUE;
     follower.initialized = follower.saveLoaded = follower.partnerOnline = follower.partnerSnapshotCommitted = TRUE;
+    leader.partnerCapFlags = follower.partnerCapFlags = SL_CAP_LINK_SYNC;
     leader.committedSnapshotRev = follower.committedSnapshotRev = 1u;
     leader.save.localTrainerId = 100u; leader.save.partnerTrainerId = 200u;
     follower.save.localTrainerId = 200u; follower.save.partnerTrainerId = 100u;
@@ -1327,6 +1336,7 @@ int main(void) {
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
     sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC;
     sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.committedSnapshotRev = 1u;
     sSoulLinkState.save.localTrainerId = 100u;
@@ -1350,6 +1360,7 @@ int main(void) {
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
     sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC;
     sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.save.localTrainerId = 200u;
     sSoulLinkState.save.partnerTrainerId = 100u;
@@ -1411,6 +1422,7 @@ int main(void) {
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
     sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC;
     sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.save.localTrainerId = 100u;
     sSoulLinkState.save.partnerTrainerId = 200u;
@@ -1521,10 +1533,11 @@ int main(void) {
     SoulLinkPayloadMonEvent ev = {0};
     int i;
 
-    /* 1) #5: EvaluateLinks must NOT pair before partnerSnapshotCommitted is TRUE */
+    /* 1) #5 & R3-#5: EvaluateLinks must NOT pair before partnerSnapshotCommitted or without SL_CAP_LINK_SYNC */
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC;
     sSoulLinkState.save.localTrainerId = 100u;
     sSoulLinkState.save.partnerTrainerId = 200u;
     sSoulLinkState.save.localMons[0] = make_mon(0x101u, 100u, 155u, SL_LOC_PARTY);
@@ -1534,6 +1547,14 @@ int main(void) {
     SoulLink_EvaluateLinks();
     assert(sSoulLinkState.save.pairCount == 0u);
     assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) == 0u);
+
+    /* Legacy peer (partnerCapFlags == 0) must NOT trigger pairing or excess release */
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = 0u;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == 0u);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) == 0u);
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC;
 
     /* 2) #7: Oversized initial link (81 vs 81) is cleanly rejected before shuffling or scheduling releases */
     sSoulLinkState.partnerSnapshotCommitted = TRUE;
@@ -1573,6 +1594,7 @@ int main(void) {
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
     sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC;
     sSoulLinkState.save.localTrainerId = 100u;
     sSoulLinkState.save.partnerTrainerId = 200u;
     sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
@@ -1678,6 +1700,34 @@ int main(void) {
         sSoulLinkState.save.localMonCount = 1u;
         SoulLink_HandleLinkSync(buf, sizeof(buf));
         assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+
+        /* R3-#6: Rewind cancels unexecuted partner-linked PENDING_DEATH when replacement pair is ACTIVE */
+        sSoulLinkState.save.localMons[0].flags |= SL_MON_FLAG_PENDING_DEATH;
+        sSoulLinkState.save.flags |= SL_SAVE_FLAG_LINK_REWIND_PENDING;
+        SoulLink_HandleLinkSync(buf, sizeof(buf));
+        assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_ACTIVE);
+        assert((sSoulLinkState.save.localMons[0].flags & (SL_MON_FLAG_PENDING_DEATH | SL_MON_FLAG_IS_DEAD)) == 0u);
+
+        /* R3-#10: Follower excess directive for a mon evicted from localMons is queued in pendingExcess and executed by identity */
+        {
+            u8 exBuf[sizeof(SoulLinkPayloadLinkSyncHeader) + sizeof(SoulLinkPair)];
+            SoulLinkPayloadLinkSyncHeader exHdr = {0};
+            SoulLinkPair exP = { 0u, 0u, 0x7777u, 200u, 0u, SL_PAIR_EXCESS_RELEASE, 0u };
+            exHdr.linkRevision = 2u; exHdr.leaderTrainerId = 100u;
+            exHdr.totalEntries = 1u; exHdr.startIndex = 0u; exHdr.count = 1u;
+            exHdr.flags = SL_LINK_SYNC_FLAG_LAST_CHUNK | SL_LINK_SYNC_FLAG_INITIAL_LINK;
+            memcpy(exBuf, &exHdr, sizeof(exHdr));
+            memcpy(exBuf + sizeof(exHdr), &exP, sizeof(exP));
+            SoulLink_HandleLinkSync(exBuf, sizeof(exBuf));
+            assert(sSoulLinkState.pendingExcessCount == 1u);
+            save.pc.boxes[0][2] = (BoxPokemon){ 0x7777u, 200u, 19u, 5, 0 };
+            sSoulLinkState.gameplayActive = TRUE;
+            sSoulLinkState.pendingBattleCatchCount = 2u;
+            SoulLink_OnBattleEnded(&save);
+            assert(sSoulLinkState.pendingBattleCatchCount == 0u);
+            assert(save.pc.boxes[0][2].species == SPECIES_NONE);
+            assert(sSoulLinkState.pendingExcessCount == 0u);
+        }
     }
     return 0;
 }
@@ -1687,8 +1737,10 @@ int main(void) {
     def test_flash_v1_mirror_migration_and_write_selection(self) -> None:
         """Exercise real ValidateExtraChunkWithLegacy + Read/WriteExtraSaveChunkNonFatal from src/save.c."""
         save_src = (ROOT / "src/save.c").read_text()
+        soullink_src = (ROOT / "src/soullink.c").read_text()
         header = (ROOT / "include/soullink.h").read_text()
         types = header[header.index("#define SOULLINK_EXTRA") : header.index("void SoulLinkSave_Init")]
+        runtime = soullink_src[soullink_src.index("typedef struct SoulLinkRuntimeState") : soullink_src.index("} SoulLinkRuntimeState;")]
 
         def _extract_fn(src: str, sig: str) -> str:
             start = src.index("\n" + sig)
@@ -1719,7 +1771,10 @@ typedef u32 (*SAVESIZEFN)(void);
 typedef struct ExtraSaveChunkHeader { int id; int sector; SAVESIZEFN sizeFunc; } ExtraSaveChunkHeader;
 """
             + types
+            + runtime
             + r"""
+} SoulLinkRuntimeState;
+static SoulLinkRuntimeState sSoulLinkState;
 u32 SoulLinkSave_sizeof(void) { return sizeof(SoulLinkSaveData); }
 static const ExtraSaveChunkHeader gExtraSaveChunkHeaders[7] = {
     {0, 0, NULL}, {1, 0, NULL}, {2, 0, NULL}, {3, 0, NULL}, {4, 0, NULL}, {5, 0, NULL},
@@ -1768,6 +1823,7 @@ static BOOL FlashWriteChunkNonFatal(u32 offset, void *src, u32 size) {
             + _extract_fn(save_src, "static BOOL ValidateExtraChunkWithLegacy(")
             + _extract_fn(save_src, "int WriteExtraSaveChunkNonFatal(")
             + _extract_fn(save_src, "BOOL ReadExtraSaveChunkNonFatal(")
+            + _extract_static_fn(soullink_src, "CopyValidatedSave")
             + r"""
 int main(void) {
     SaveData save = {0};
@@ -1787,14 +1843,18 @@ int main(void) {
     memcpy(gFlash + 47 * SAVE_SECTOR_SIZE, &v1, SOULLINK_SAVE_V1_SIZE);
     CreateChunkFooterWithSaveNo(gFlash + 47 * SAVE_SECTOR_SIZE, SOULLINK_EXTRA_SAVE_CHUNK_ID, SOULLINK_SAVE_V1_SIZE, 7u);
 
-    /* ReadExtraSaveChunkNonFatal MUST validate the v1 footer on mirror 0 and return it! */
+    /* ReadExtraSaveChunkNonFatal MUST validate the v1 footer on mirror 0, and CopyValidatedSave MUST migrate it to v2! */
     assert(ReadExtraSaveChunkNonFatal(&save, SOULLINK_EXTRA_SAVE_CHUNK_ID, outBuf, tmpBuf, sizeof(outBuf), &status));
     assert(status == LOAD_STATUS_IS_GOOD);
-    assert(((SoulLinkSaveData *)outBuf)->version == SOULLINK_SAVE_VERSION_V1);
-    assert(((SoulLinkSaveData *)outBuf)->partnerTrainerId == 0x55667788u);
+    SoulLink_CopyValidatedSave((const SoulLinkSaveData *)outBuf);
+    assert(sSoulLinkState.save.version == SOULLINK_SAVE_VERSION);
+    assert(sSoulLinkState.save.partnerTrainerId == 0x55667788u);
+    assert(sSoulLinkState.save.localMonCount == 2u);
+    assert(sSoulLinkState.save.pairCount == 0u);
+    assert(sSoulLinkState.save.nextLinkId == 1u);
 
     /* First v2 WriteExtraSaveChunkNonFatal MUST write to mirror 1 (sector 111) FIRST, preserving v1 mirror 0! */
-    ((SoulLinkSaveData *)outBuf)->version = SOULLINK_SAVE_VERSION;
+    memcpy(outBuf, &sSoulLinkState.save, sizeof(SoulLinkSaveData));
     assert(WriteExtraSaveChunkNonFatal(&save, SOULLINK_EXTRA_SAVE_CHUNK_ID, outBuf, tmpBuf, sizeof(outBuf)) == WRITE_STATUS_SUCCESS);
     assert(gWriteOrderCount == 2);
     assert(gWriteOrder[0] == 111 && gWriteOrder[1] == 47);

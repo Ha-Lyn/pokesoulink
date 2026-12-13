@@ -165,6 +165,7 @@ void BattleSetup_Delete(BattleSetup *setup) {
     BattleSetupSub134_Delete(setup->unk_134);
     Heap_Free(setup->bugContestMon);
     Heap_Free(setup);
+    SoulLink_SetBattleActive(FALSE);
 }
 
 void BattleSetup_AddMonToParty(BattleSetup *setup, Pokemon *mon, int battlerId) {

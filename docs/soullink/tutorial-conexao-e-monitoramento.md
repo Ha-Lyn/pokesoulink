@@ -264,26 +264,33 @@ def is_newer_saveno(a, b):
 with open(sys.argv[1], "rb") as f:
     data = f.read()
 
-SIZE = 0x26D0
+SIZES = (0x2D18, 0x26D0)  # v2 atual, v1 legado
 best = None
 for bank, off in ((0, 47 * 0x1000), (1, 0x40000 + 47 * 0x1000)):
-    if len(data) < off + SIZE + 16:
-        print(f"Espelho {bank} (0x{off:05X}): fora do tamanho do arquivo")
+    matched = None
+    for sz in SIZES:
+        if len(data) < off + sz + 16:
+            continue
+        fmagic, saveno, size, idx, crc = struct.unpack_from("<IIIHH", data, off + sz)
+        calc = crc16_ccitt(data[off : off + sz + 14])
+        if fmagic == 0x20060623 and idx == 6 and size == sz and crc == calc:
+            matched = (saveno, sz, fmagic, idx, crc, calc)
+            break
+    if matched is None:
+        print(f"Espelho {bank} (0x{off:05X}): FOOTER INVALIDO")
         continue
+    saveno, sz, fmagic, idx, crc, calc = matched
     magic, ver, flags = struct.unpack_from("<IHH", data, off)
-    fmagic, saveno, size, idx, crc = struct.unpack_from("<IIIHH", data, off + SIZE)
-    calc = crc16_ccitt(data[off : off + SIZE + 14])
-    footer_ok = (fmagic == 0x20060623 and idx == 6 and size == SIZE and crc == calc)
-    print(f"Espelho {bank} (0x{off:05X}): {'FOOTER OK' if footer_ok else 'FOOTER INVALIDO'} saveno={saveno} magic=0x{magic:08X} fmagic=0x{fmagic:08X} idx={idx} size=0x{size:X} crc=0x{crc:04X}/0x{calc:04X}")
-    if footer_ok and (best is None or is_newer_saveno(saveno, best[0])):
-        best = (saveno, bank, off, magic, ver)
+    print(f"Espelho {bank} (0x{off:05X}): FOOTER OK saveno={saveno} magic=0x{magic:08X} ver={ver} size=0x{sz:X} crc=0x{crc:04X}/0x{calc:04X}")
+    if best is None or is_newer_saveno(saveno, best[0]):
+        best = (saveno, bank, off, magic, ver, sz)
 
 if not best:
     sys.exit("Nenhum espelho ExtraSaveChunk #6 valido encontrado.")
 
-saveno, bank, off, magic, ver = best
-if magic != 0x534C5356 or ver != 1:
-    sys.exit(f"Espelho ativo #{bank} (saveno={saveno}) tem payload SoulLink invalido (magic=0x{magic:08X}, ver={ver}); a ROM rejeitara este chunk.")
+saveno, bank, off, magic, ver, sz = best
+if magic != 0x534C5356 or ver not in (1, 2) or (ver == 2 and sz != 0x2D18) or (ver == 1 and sz != 0x26D0):
+    sys.exit(f"Espelho ativo #{bank} (saveno={saveno}) tem payload SoulLink invalido (magic=0x{magic:08X}, ver={ver}, size=0x{sz:X}); a ROM rejeitara este chunk.")
 
 room = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
 ltid, ptid = struct.unpack_from("<II", data, off + 0x18)

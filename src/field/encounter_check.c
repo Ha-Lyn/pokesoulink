@@ -237,7 +237,19 @@ BOOL FieldSystem_PerformLandOrSurfEncounterCheck(FieldSystem *fieldSystem) {
     Pokemon *leadMon = Party_GetMonByIndex(party, 0);
     EncounterGenState_Init(fieldSystem, leadMon, encData, &encounterGen);
     if (!RoamerSave_RepelNotInUse(Save_Roamers_Get(fieldSystem->saveData))) {
-        Pokemon *mon = GetFirstAliveMonInParty_CrashIfNone(party);
+        Pokemon *mon = NULL;
+        int i;
+        int partyCount = Party_GetCount(party);
+        for (i = 0; i < partyCount; i++) {
+            Pokemon *cand = Party_GetMonByIndex(party, i);
+            if (cand != NULL && !GetMonData(cand, MON_DATA_IS_EGG, NULL) && GetMonData(cand, MON_DATA_HP, NULL) != 0) {
+                mon = cand;
+                break;
+            }
+        }
+        if (mon == NULL) {
+            return FALSE;
+        }
         encounterGen.isRepel = TRUE;
         encounterGen.level = GetMonData(mon, MON_DATA_LEVEL, NULL);
     }
