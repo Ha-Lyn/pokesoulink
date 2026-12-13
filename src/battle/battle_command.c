@@ -49,6 +49,8 @@
 #include "sound_playback.h"
 #include "font_sprite.h"
 #include "palette_blink.h"
+#include "save.h"
+#include "soullink.h"
 #include "ui_util.h"
 
 int BattleScriptReadWord(BattleContext *ctx);
@@ -985,6 +987,12 @@ BOOL BtlCmd_TryFaintMon(BattleSystem *battleSystem, BattleContext *ctx) {
         ctx->battleStatus |= MaskOfFlagNo(battlerId) << BATTLE_STATUS_FAINTED_SHIFT;
         ctx->totalTimesFainted[battlerId]++;
         UpdateFriendshipFainted(battleSystem, ctx, battlerId);
+        if (BattleSystem_GetFieldSide(battleSystem, battlerId) == 0
+            && (BattleSystem_GetBattleType(battleSystem)
+                & (BATTLE_TYPE_LINK | BATTLE_TYPE_SAFARI | BATTLE_TYPE_FRONTIER | BATTLE_TYPE_PAL_PARK | BATTLE_TYPE_TUTORIAL)) == 0) {
+            Pokemon *faintedMon = BattleSystem_GetPartyMon(battleSystem, battlerId, ctx->selectedMonIndex[battlerId]);
+            SoulLink_OnBattleMonFainted(SaveData_Get(), faintedMon);
+        }
     }
 
     return FALSE;
@@ -7001,6 +7009,9 @@ static void Task_GetPokemon(SysTask *task, void *inData) {
                 break;
             }
             if (Party_AddMon(party, mon) == TRUE) {
+                int partyCount = Party_GetCount(party);
+                u8 caughtSlot = (partyCount > 0) ? (u8)(partyCount - 1) : 0xFFu;
+                SoulLink_OnMonCaught(SaveData_Get(), mon, FALSE, caughtSlot);
                 if (data->state == STATE_GET_POKEMON_STORE_MON_NO_NAMING_SCREEN) {
                     PaletteBlink_SetState(BattleSystem_GetMessageIcon(data->battleSystem), 1);
                     PaletteData_BeginPaletteFade(paletteData, 0xF, 0xFFFF, 1, 0, 0x10, RGB_BLACK);
@@ -7023,6 +7034,7 @@ static void Task_GetPokemon(SysTask *task, void *inData) {
                 BattleSystem_SetPokedexCaught(data->battleSystem, battlerId);
             }
             PCStorage_PlaceMonInBoxFirstEmptySlot(pcStorage, emptyBox, Mon_GetBoxMon(mon));
+            SoulLink_OnMonCaught(SaveData_Get(), mon, TRUE, 0xFFu);
             if (data->state == STATE_GET_POKEMON_STORE_MON_NO_NAMING_SCREEN) {
                 BattleMessage msg;
                 if (activeBox == emptyBox) {

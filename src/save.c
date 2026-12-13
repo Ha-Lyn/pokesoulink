@@ -10,6 +10,7 @@
 #include "save_misc_data.h"
 #include "system.h"
 #include "friend_roster.h"
+#include "soullink.h"
 
 static BOOL saveWritten;
 static SaveData *sSaveDataPtr;
@@ -46,6 +47,7 @@ static void SaveData_InitSubstructs(struct SaveArrayHeader *arr_hdr);
 static void SaveData_InitSlotSpecs(struct SaveSlotSpec *slotSpecs, struct SaveArrayHeader *headers);
 static void Save_InitDynamicRegion_Internal(u8 *dynamic_region, struct SaveArrayHeader *headers);
 static void CreateChunkFooter(SaveData *saveData, void *data, int idx, u32 size);
+static void CreateChunkFooterWithSaveNo(void *data, int idx, u32 size, u32 saveno);
 static BOOL ValidateChunk(SaveData *saveData, void *data, int idx, u32 size);
 static u32 SaveArray_GetFooterSaveNo(void *data, u32 size);
 static void Save_GetExtraChunkKeys(SaveData *saveData, int idx, u32 *key0, u32 *key1, u8 *lastSlot);
@@ -53,6 +55,8 @@ static void Save_SetExtraChunkKeys(SaveData *saveData, int idx, u32 key0, u32 ke
 static BOOL SaveDetectFlash(void);
 static s32 FlashWriteChunk(u32 offset, void *data, u32 size);
 static BOOL FlashLoadChunk(u32 offset, void *data, u32 size);
+static BOOL FlashWriteChunkNonFatal(u32 offset, void *data, u32 size);
+static BOOL FlashLoadChunkNonFatal(u32 offset, void *data, u32 size);
 static void FlashWriteCommandCallback(void *arg);
 static s32 FlashWriteChunkInternal(u32 offset, void *data, u32 size);
 static BOOL WaitFlashWrite(s32 lockId, BOOL checkResult, BOOL *resultSuccess);
@@ -108,6 +112,7 @@ SaveData *SaveData_New(void) {
         } else if (err2 == 2) {
             ret->statusFlags |= 0x10;
         }
+        SoulLink_OnSaveLoaded(ret);
         break;
     case LOAD_STATUS_TOTAL_FAIL:
         ret->statusFlags |= 2;
@@ -168,6 +173,7 @@ BOOL SaveData_TryLoadOnContinue(SaveData *saveData) {
         saveData->isNewGame = FALSE;
         Save_CheckFrontierData(saveData, &err1, &err2);
         Save_ResetPCBoxModifiedFlags(saveData);
+        SoulLink_OnSaveLoaded(saveData);
         return TRUE;
     }
     return FALSE;
@@ -213,6 +219,7 @@ void Save_InitDynamicRegion(SaveData *saveData) {
     saveData->sectorCleanFlag[0] = 1;
     saveData->sectorCleanFlag[1] = 1;
     Save_InitDynamicRegion_Internal(saveData->dynamic_region, saveData->arrayHeaders);
+    SoulLink_OnNewGame();
 }
 
 BOOL Save_FlashChipIsDetected(SaveData *saveData) {
@@ -688,6 +695,9 @@ static void Save_WriteManFinish(SaveData *saveData, struct AsyncWriteManager *wr
         saveData->isNewGame = FALSE;
     }
     Sys_ClearSleepDisableFlag(1);
+    if (status != WRITE_STATUS_TOTAL_FAIL) {
+        SoulLink_OnSaveWritten(saveData);
+    }
 }
 
 static void CancelAsyncSave(SaveData *saveData, struct AsyncWriteManager *writeMan) {
@@ -824,7 +834,7 @@ void Save_WipeExtraChunks(SaveData *saveData) {
     }
 
     for (i = 0; i < gNumExtraSaveChunkHeaders; i++) {
-        if (chunkHeaders[i].id != 0) {
+        if (chunkHeaders[i].id != 0 && chunkHeaders[i].id != SOULLINK_EXTRA_SAVE_CHUNK_ID) {
             data = ReadExtraSaveChunk(saveData, HEAP_ID_3, chunkHeaders[i].id, &status);
             GF_ASSERT(data != NULL);
             MI_CpuClear8(data, chunkHeaders[i].sizeFunc());
@@ -838,12 +848,16 @@ void Save_WipeExtraChunks(SaveData *saveData) {
 }
 
 static void CreateChunkFooter(SaveData *saveData, void *data, int idx, u32 size) {
+    CreateChunkFooterWithSaveNo(data, idx, size, saveData->lastGoodSaveNo + 1);
+}
+
+static void CreateChunkFooterWithSaveNo(void *data, int idx, u32 size, u32 saveno) {
     struct SaveArrayFooter *footer;
 
     footer = (struct SaveArrayFooter *)((u8 *)data + size);
 
     footer->magic = SAVE_CHUNK_MAGIC;
-    footer->saveno = saveData->lastGoodSaveNo + 1;
+    footer->saveno = saveno;
     footer->size = size;
     footer->idx = idx;
     footer->crc = GF_CalcCRC16(data, size + offsetof(struct SaveArrayFooter, crc));
@@ -908,6 +922,101 @@ int WriteExtraSaveChunk(SaveData *saveData, int idx, void *data) {
     }
     Sys_ClearSleepDisableFlag(1);
     return 3;
+}
+
+int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *probeBuf, u32 bufSize) {
+    const struct ExtraSaveChunkHeader *hdr;
+    u32 dataSize;
+    u32 size;
+    u32 sector0;
+    u32 sector1;
+    u32 firstSector;
+    u32 secondSector;
+    u32 nextSaveno;
+    BOOL readOk0;
+    BOOL readOk1;
+    BOOL valid0;
+    BOOL valid1;
+    u32 saveno0;
+    u32 saveno1;
+    BOOL ok1;
+    BOOL ok2;
+
+    if (saveData == NULL || data == NULL || probeBuf == NULL || data == probeBuf
+        || idx < 0 || idx >= gNumExtraSaveChunkHeaders) {
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+    hdr = &gExtraSaveChunkHeaders[idx];
+    if (hdr->id != idx) {
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
+    dataSize = hdr->sizeFunc();
+    size = dataSize + sizeof(struct SaveArrayFooter);
+    if (bufSize < size) {
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
+    sector0 = hdr->sector;
+    sector1 = hdr->sector + 64;
+
+    Sys_SetSleepDisableFlag(1);
+
+    readOk0 = FlashLoadChunkNonFatal(sector0 * SAVE_SECTOR_SIZE, probeBuf, size);
+    valid0 = readOk0 && ValidateChunk(saveData, probeBuf, idx, dataSize);
+    saveno0 = valid0 ? SaveArray_GetFooterSaveNo(probeBuf, dataSize) : 0u;
+
+    readOk1 = FlashLoadChunkNonFatal(sector1 * SAVE_SECTOR_SIZE, probeBuf, size);
+    valid1 = readOk1 && ValidateChunk(saveData, probeBuf, idx, dataSize);
+    saveno1 = valid1 ? SaveArray_GetFooterSaveNo(probeBuf, dataSize) : 0u;
+
+    if (!readOk0 || !readOk1) {
+        // Card read failed on at least one mirror; defer the checkpoint rather than
+        // risking overwriting a mirror whose current generation could not be read.
+        Sys_ClearSleepDisableFlag(1);
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
+    if (valid0 && valid1) {
+        if (SaveCounterCompare(saveno0, saveno1) >= 0) {
+            nextSaveno = saveno0 + 1u;
+            firstSector = sector1;
+            secondSector = sector0;
+        } else {
+            nextSaveno = saveno1 + 1u;
+            firstSector = sector0;
+            secondSector = sector1;
+        }
+    } else if (valid0 && !valid1) {
+        nextSaveno = saveno0 + 1u;
+        firstSector = sector1;
+        secondSector = sector0;
+    } else if (!valid0 && valid1) {
+        nextSaveno = saveno1 + 1u;
+        firstSector = sector0;
+        secondSector = sector1;
+    } else {
+        nextSaveno = 1u;
+        firstSector = sector0;
+        secondSector = sector1;
+    }
+
+    CreateChunkFooterWithSaveNo(data, idx, dataSize, nextSaveno);
+    if (!ValidateChunk(saveData, data, idx, dataSize)) {
+        Sys_ClearSleepDisableFlag(1);
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
+    ok1 = FlashWriteChunkNonFatal(firstSector * SAVE_SECTOR_SIZE, data, size);
+    if (!ok1) {
+        // Leave secondSector (the newest valid mirror) untouched when the first write fails.
+        Sys_ClearSleepDisableFlag(1);
+        return WRITE_STATUS_TOTAL_FAIL;
+    }
+
+    ok2 = FlashWriteChunkNonFatal(secondSector * SAVE_SECTOR_SIZE, data, size);
+    Sys_ClearSleepDisableFlag(1);
+    return ok2 ? WRITE_STATUS_SUCCESS : WRITE_STATUS_NEXT;
 }
 
 int WriteExtraSaveChunkKeyed(SaveData *saveData, int idx, void *data) {
@@ -999,6 +1108,72 @@ void *ReadExtraSaveChunk(SaveData *saveData, enum HeapID heapID, int idx, int *r
     saveData->lastGoodSaveSlot = 0;
     saveData->lastGoodSaveNo = 0;
     return ret;
+}
+
+BOOL ReadExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *outBuf, void *tmpBuf, u32 bufSize, int *ret_p) {
+    const struct ExtraSaveChunkHeader *hdr;
+    u32 dataSize;
+    u32 size;
+    BOOL read0;
+    BOOL read1;
+    BOOL valid0;
+    BOOL valid1;
+    u32 saveno0;
+    u32 saveno1;
+
+    if (ret_p != NULL) {
+        *ret_p = LOAD_STATUS_TOTAL_FAIL;
+    }
+    if (saveData == NULL || outBuf == NULL || tmpBuf == NULL || outBuf == tmpBuf
+        || idx < 0 || idx >= gNumExtraSaveChunkHeaders) {
+        return FALSE;
+    }
+    hdr = &gExtraSaveChunkHeaders[idx];
+    if (hdr->id != idx) {
+        return FALSE;
+    }
+
+    dataSize = hdr->sizeFunc();
+    size = dataSize + sizeof(struct SaveArrayFooter);
+    if (bufSize < size) {
+        return FALSE;
+    }
+
+    read0 = FlashLoadChunkNonFatal(hdr->sector * SAVE_SECTOR_SIZE, outBuf, size);
+    valid0 = read0 && ValidateChunk(saveData, outBuf, idx, dataSize);
+    saveno0 = valid0 ? SaveArray_GetFooterSaveNo(outBuf, dataSize) : 0u;
+
+    read1 = FlashLoadChunkNonFatal((hdr->sector + 64) * SAVE_SECTOR_SIZE, tmpBuf, size);
+    valid1 = read1 && ValidateChunk(saveData, tmpBuf, idx, dataSize);
+    saveno1 = valid1 ? SaveArray_GetFooterSaveNo(tmpBuf, dataSize) : 0u;
+
+    if (valid0 && !valid1) {
+        if (ret_p != NULL) {
+            *ret_p = LOAD_STATUS_IS_GOOD;
+        }
+        return TRUE;
+    }
+    if (!valid0 && valid1) {
+        MI_CpuCopy8(tmpBuf, outBuf, size);
+        if (ret_p != NULL) {
+            *ret_p = LOAD_STATUS_IS_GOOD;
+        }
+        return TRUE;
+    }
+    if (valid0 && valid1) {
+        if (SaveCounterCompare(saveno0, saveno1) < 0) {
+            MI_CpuCopy8(tmpBuf, outBuf, size);
+        }
+        if (ret_p != NULL) {
+            *ret_p = LOAD_STATUS_IS_GOOD;
+        }
+        return TRUE;
+    }
+
+    if (ret_p != NULL) {
+        *ret_p = (read0 && read1) ? LOAD_STATUS_NOT_EXIST : LOAD_STATUS_TOTAL_FAIL;
+    }
+    return FALSE;
 }
 
 void *ReadExtraSaveChunkKeyed(SaveData *saveData, enum HeapID heapID, int idx, int *ret_p, int *ret2_p) {
@@ -1125,6 +1300,44 @@ static BOOL FlashLoadChunk(u32 offset, void *data, u32 size) {
         Heap_Free(sSaveDataPtr);
         ShowSaveDataReadError(HEAP_ID_1);
     }
+    return result;
+}
+
+static BOOL FlashLoadChunkNonFatal(u32 offset, void *data, u32 size) {
+    s32 lock;
+    BOOL result;
+
+    lock = OS_GetLockID();
+    if (lock == OS_LOCK_ID_ERROR) {
+        return FALSE;
+    }
+    CARD_LockBackup(lock);
+    CARD_ReadBackupAsync(offset, data, size, NULL, NULL);
+    result = CARD_WaitBackupAsync();
+    CARD_UnlockBackup(lock);
+    OS_ReleaseLockID(lock);
+    return result;
+}
+
+static BOOL FlashWriteChunkNonFatal(u32 offset, void *data, u32 size) {
+    s32 lock;
+    BOOL result;
+    u32 probeWord;
+
+    lock = OS_GetLockID();
+    if (lock == OS_LOCK_ID_ERROR) {
+        return FALSE;
+    }
+    CARD_LockBackup(lock);
+    if (!CARD_ReadBackup(0, &probeWord, sizeof(u32))) {
+        CARD_UnlockBackup(lock);
+        OS_ReleaseLockID(lock);
+        return FALSE;
+    }
+    CARD_WriteAndVerifyBackupAsync(offset, data, size, NULL, NULL);
+    result = CARD_WaitBackupAsync();
+    CARD_UnlockBackup(lock);
+    OS_ReleaseLockID(lock);
     return result;
 }
 

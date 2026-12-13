@@ -112,8 +112,13 @@ void Save_Cancel(SaveData *saveData);
 u16 SaveArray_CalcCRC16(SaveData *saveData, const void *data, u32 size);
 void Save_WipeExtraChunks(SaveData *saveData);
 int WriteExtraSaveChunk(SaveData *saveData, int idx, void *data);
+// Returns WRITE_STATUS_SUCCESS when both mirrors succeed, WRITE_STATUS_NEXT when
+// only the first mirror succeeds (degraded; second mirror needs repair on next save),
+// or WRITE_STATUS_TOTAL_FAIL when probing or the first mirror write fails.
+int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *probeBuf, u32 bufSize);
 int WriteExtraSaveChunkKeyed(SaveData *saveData, int idx, void *data);
 void *ReadExtraSaveChunk(SaveData *saveData, enum HeapID heapID, int idx, int *ret_p);
+BOOL ReadExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *outBuf, void *tmpBuf, u32 bufSize, int *ret_p);
 void *ReadExtraSaveChunkKeyed(SaveData *saveData, enum HeapID heapID, int idx, int *ret_p, int *ret2_p);
 BOOL SaveSubstruct_AssertCRC(int idx);
 void SaveSubstruct_UpdateCRC(int idx);
