@@ -990,11 +990,11 @@ int main(void) {
     assert(sSoulLinkState.saveLoaded == TRUE);
     assert(sSoulLinkState.flashLoadPending == TRUE);
     assert(sSoulLinkState.saveDirty == FALSE);
-    assert(gReadCalls == 2);
+    assert(gReadCalls == 1);
 
     /* 2) Normal SAVE while reads are STILL failing MUST NOT overwrite Flash with baseline! */
     SoulLink_OnSaveWritten(&saveData);
-    assert(gReadCalls == 4);
+    assert(gReadCalls == 2);
     assert(gWriteCalls == 0);
     assert(sSoulLinkState.flashLoadPending == TRUE);
 
@@ -1535,7 +1535,7 @@ int main(void) {
     assert(sSoulLinkState.save.pairCount == 0u);
     assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) == 0u);
 
-    /* 2) #7: Oversized initial link (81 vs 81) caps at SOULLINK_MAX_PAIRS (80) and marks 81st as excess */
+    /* 2) #7: Oversized initial link (81 vs 81) is cleanly rejected before shuffling or scheduling releases */
     sSoulLinkState.partnerSnapshotCommitted = TRUE;
     for (i = 0; i < 81; i++) {
         sSoulLinkState.save.localMons[i] = make_mon(0x1000u + (u32)i, 100u, 155u, SL_LOC_PC_BOX);
@@ -1544,22 +1544,59 @@ int main(void) {
     sSoulLinkState.save.localMonCount = 81u;
     sSoulLinkState.save.partnerMonCount = 81u;
     SoulLink_EvaluateLinks();
-    assert(sSoulLinkState.save.pairCount == SOULLINK_MAX_PAIRS);
-    {
-        int localExcess = 0, partnerExcess = 0;
-        for (i = 0; i < 81; i++) {
-            if ((sSoulLinkState.save.localMons[i].flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) localExcess++;
-            if ((sSoulLinkState.save.partnerMons[i].flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) partnerExcess++;
-        }
-        assert(localExcess == 1 && partnerExcess == 1);
+    assert(sSoulLinkState.save.pairCount == 0u);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) == 0u);
+    for (i = 0; i < 81; i++) {
+        assert((sSoulLinkState.save.localMons[i].flags & SL_MON_FLAG_PENDING_RELEASE) == 0u);
+        assert((sSoulLinkState.save.partnerMons[i].flags & SL_MON_FLAG_PENDING_RELEASE) == 0u);
     }
 
-    /* 3) #8: Reconnect SoulLink_BeginLinkSync still includes INITIAL_LINK flag + follower excess directive */
+    /* 3) #8: 80 vs 81 initial link + full 128-entry partner roster eviction preserves PENDING_RELEASE on reconnect */
+    sSoulLinkState.save.localMonCount = 80u;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == SOULLINK_MAX_PAIRS);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) != 0u);
+    /* Fill partnerMons to 128 capacity and add 2 more catches -> pending release entry must NOT be evicted! */
+    for (i = 81; i < 130; i++) {
+        SoulLinkMonRecord extra = make_mon(0x3000u + (u32)i, 200u, 16u, SL_LOC_PC_BOX);
+        extra.lastUpdateTick = (u32)(500 + i);
+        SoulLink_UpsertMon(sSoulLinkState.save.partnerMons, &sSoulLinkState.save.partnerMonCount, &extra);
+    }
     gTxCount = 0;
     SoulLink_BeginLinkSync();
     assert(sSoulLinkState.linkTxTotal == 81u);
     assert((sSoulLinkState.linkTxFlags & SL_LINK_SYNC_FLAG_INITIAL_LINK) != 0u);
     assert(sSoulLinkState.linkTxBuf[80].state == SL_PAIR_EXCESS_RELEASE);
+
+    /* 3b) #6: FIFO catch order survives save reload even when a new catch evicts an earlier released slot */
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.save.localTrainerId = 100u;
+    sSoulLinkState.save.partnerTrainerId = 200u;
+    sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
+    /* Fill 128 slots: slot 0 is RELEASED, slots 1..126 are DEAD, slot 127 is older waiting catch 0xC1 */
+    sSoulLinkState.save.localMons[0] = make_mon(0x9000u, 100u, 16u, SL_LOC_RELEASED);
+    for (i = 1; i < 127; i++) {
+        sSoulLinkState.save.localMons[i] = make_mon(0x9000u + (u32)i, 100u, 16u, SL_LOC_FAINTED_DEAD);
+        sSoulLinkState.save.localMons[i].flags |= SL_MON_FLAG_IS_DEAD;
+    }
+    sSoulLinkState.save.localMons[127] = make_mon(0xC1u, 100u, 155u, SL_LOC_PC_BOX);
+    sSoulLinkState.save.localMonCount = 128u;
+    /* Newer catch 0xC2 evicts slot 0 -> must shift to tail (slot 127), keeping 0xC1 ahead of 0xC2! */
+    {
+        SoulLinkMonRecord newer = make_mon(0xC2u, 100u, 158u, SL_LOC_PC_BOX);
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &newer);
+    }
+    /* Simulate save reload clearing runtime catchSeq tables */
+    memset(sSoulLinkState.localCatchSeq, 0, sizeof(sSoulLinkState.localCatchSeq));
+    sSoulLinkState.save.partnerMons[0] = make_mon(0xD1u, 200u, 152u, SL_LOC_PARTY);
+    sSoulLinkState.save.partnerMonCount = 1u;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == 1u);
+    assert(sSoulLinkState.save.pairs[0].localPersonality == 0xC1u);
+    assert(sSoulLinkState.save.pairs[0].partnerPersonality == 0xD1u);
 
     /* 4) #4, #11, #12, #13: Title-screen guard, Day Care retry, and evicted-roster pair death */
     memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
@@ -1646,3 +1683,124 @@ int main(void) {
 }
 """
         _compile_and_run(code, "cr_regressions")
+
+    def test_flash_v1_mirror_migration_and_write_selection(self) -> None:
+        """Exercise real ValidateExtraChunkWithLegacy + Read/WriteExtraSaveChunkNonFatal from src/save.c."""
+        save_src = (ROOT / "src/save.c").read_text()
+        header = (ROOT / "include/soullink.h").read_text()
+        types = header[header.index("#define SOULLINK_EXTRA") : header.index("void SoulLinkSave_Init")]
+
+        def _extract_fn(src: str, sig: str) -> str:
+            start = src.index("\n" + sig)
+            return src[start : src.index("\n}", start) + 2] + "\n"
+
+        code = (
+            r"""
+#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef int BOOL;
+enum {
+    FALSE = 0, TRUE = 1, PLAYER_NAME_LENGTH = 7, PARTY_SIZE = 6,
+    SAVE_SECTOR_SIZE = 0x1000,
+    LOAD_STATUS_IS_GOOD = 1, LOAD_STATUS_NOT_EXIST = 2, LOAD_STATUS_TOTAL_FAIL = 3,
+    WRITE_STATUS_SUCCESS = 2, WRITE_STATUS_NEXT = 1, WRITE_STATUS_TOTAL_FAIL = 3
+};
+#define MI_CpuClear8(dst,n) memset(dst,0,n)
+#define MI_CpuCopy8(src,dst,n) memcpy(dst,src,n)
+#define Sys_SetSleepDisableFlag(x) ((void)(x))
+#define Sys_ClearSleepDisableFlag(x) ((void)(x))
+struct SaveArrayFooter { u32 magic; u32 saveno; u32 size; u16 idx; u16 crc; };
+typedef struct SaveData { int dummy; } SaveData;
+typedef u32 (*SAVESIZEFN)(void);
+typedef struct ExtraSaveChunkHeader { int id; int sector; SAVESIZEFN sizeFunc; } ExtraSaveChunkHeader;
+"""
+            + types
+            + r"""
+u32 SoulLinkSave_sizeof(void) { return sizeof(SoulLinkSaveData); }
+static const ExtraSaveChunkHeader gExtraSaveChunkHeaders[7] = {
+    {0, 0, NULL}, {1, 0, NULL}, {2, 0, NULL}, {3, 0, NULL}, {4, 0, NULL}, {5, 0, NULL},
+    { SOULLINK_EXTRA_SAVE_CHUNK_ID, 47, SoulLinkSave_sizeof }
+};
+static const int gNumExtraSaveChunkHeaders = 7;
+
+static u8 gFlash[128 * SAVE_SECTOR_SIZE];
+static int gWriteOrder[4];
+static int gWriteOrderCount = 0;
+
+static u16 simple_crc(const u8 *buf, u32 len) {
+    u16 c = 0x1234u;
+    u32 i;
+    for (i = 0u; i < len; i++) c = (u16)((c * 33u) ^ buf[i]);
+    return c;
+}
+static BOOL ValidateChunk(SaveData *s, void *buf, int idx, u32 dataSize) {
+    struct SaveArrayFooter *f = (struct SaveArrayFooter *)((u8 *)buf + dataSize);
+    (void)s;
+    return f->magic == 0x20060623u && f->size == dataSize && f->idx == (u16)idx
+        && f->crc == simple_crc((const u8 *)buf, dataSize);
+}
+static u32 SaveArray_GetFooterSaveNo(void *buf, u32 dataSize) {
+    return ((struct SaveArrayFooter *)((u8 *)buf + dataSize))->saveno;
+}
+static void CreateChunkFooterWithSaveNo(void *buf, int idx, u32 dataSize, u32 saveno) {
+    struct SaveArrayFooter *f = (struct SaveArrayFooter *)((u8 *)buf + dataSize);
+    f->magic = 0x20060623u;
+    f->saveno = saveno;
+    f->size = dataSize;
+    f->idx = (u16)idx;
+    f->crc = simple_crc((const u8 *)buf, dataSize);
+}
+static int SaveCounterCompare(u32 a, u32 b) { return (a == b) ? 0 : ((a > b) ? 1 : -1); }
+static BOOL FlashLoadChunkNonFatal(u32 offset, void *dst, u32 size) {
+    memcpy(dst, gFlash + offset, size);
+    return TRUE;
+}
+static BOOL FlashWriteChunkNonFatal(u32 offset, void *src, u32 size) {
+    if (gWriteOrderCount < 4) gWriteOrder[gWriteOrderCount++] = (int)(offset / SAVE_SECTOR_SIZE);
+    memcpy(gFlash + offset, src, size);
+    return TRUE;
+}
+"""
+            + _extract_fn(save_src, "static BOOL ValidateExtraChunkWithLegacy(")
+            + _extract_fn(save_src, "int WriteExtraSaveChunkNonFatal(")
+            + _extract_fn(save_src, "BOOL ReadExtraSaveChunkNonFatal(")
+            + r"""
+int main(void) {
+    SaveData save = {0};
+    u8 outBuf[sizeof(SoulLinkSaveData) + sizeof(struct SaveArrayFooter)];
+    u8 tmpBuf[sizeof(SoulLinkSaveData) + sizeof(struct SaveArrayFooter)];
+    SoulLinkSaveData v1 = {0};
+    int status = 0;
+
+    memset(gFlash, 0xFF, sizeof(gFlash));
+    v1.magic = SOULLINK_SAVE_MAGIC;
+    v1.version = SOULLINK_SAVE_VERSION_V1;
+    v1.localTrainerId = 0x11223344u;
+    v1.partnerTrainerId = 0x55667788u;
+    v1.localMonCount = 2u;
+
+    /* Place a valid v1 chunk ONLY in mirror 0 (sector 47) with saveno=7; mirror 1 (sector 111) is blank */
+    memcpy(gFlash + 47 * SAVE_SECTOR_SIZE, &v1, SOULLINK_SAVE_V1_SIZE);
+    CreateChunkFooterWithSaveNo(gFlash + 47 * SAVE_SECTOR_SIZE, SOULLINK_EXTRA_SAVE_CHUNK_ID, SOULLINK_SAVE_V1_SIZE, 7u);
+
+    /* ReadExtraSaveChunkNonFatal MUST validate the v1 footer on mirror 0 and return it! */
+    assert(ReadExtraSaveChunkNonFatal(&save, SOULLINK_EXTRA_SAVE_CHUNK_ID, outBuf, tmpBuf, sizeof(outBuf), &status));
+    assert(status == LOAD_STATUS_IS_GOOD);
+    assert(((SoulLinkSaveData *)outBuf)->version == SOULLINK_SAVE_VERSION_V1);
+    assert(((SoulLinkSaveData *)outBuf)->partnerTrainerId == 0x55667788u);
+
+    /* First v2 WriteExtraSaveChunkNonFatal MUST write to mirror 1 (sector 111) FIRST, preserving v1 mirror 0! */
+    ((SoulLinkSaveData *)outBuf)->version = SOULLINK_SAVE_VERSION;
+    assert(WriteExtraSaveChunkNonFatal(&save, SOULLINK_EXTRA_SAVE_CHUNK_ID, outBuf, tmpBuf, sizeof(outBuf)) == WRITE_STATUS_SUCCESS);
+    assert(gWriteOrderCount == 2);
+    assert(gWriteOrder[0] == 111 && gWriteOrder[1] == 47);
+    assert(SaveArray_GetFooterSaveNo(gFlash + 111 * SAVE_SECTOR_SIZE, sizeof(SoulLinkSaveData)) == 8u);
+    return 0;
+}
+"""
+        )
+        _compile_and_run(code, "flash_v1_migration")

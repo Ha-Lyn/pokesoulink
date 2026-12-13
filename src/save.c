@@ -925,6 +925,27 @@ int WriteExtraSaveChunk(SaveData *saveData, int idx, void *data) {
     return 3;
 }
 
+static BOOL ValidateExtraChunkWithLegacy(
+    SaveData *saveData,
+    void *buf,
+    int idx,
+    u32 currentSize,
+    u32 *savenoOut
+) {
+    if (ValidateChunk(saveData, buf, idx, currentSize)) {
+        *savenoOut = SaveArray_GetFooterSaveNo(buf, currentSize);
+        return TRUE;
+    }
+    if (idx == SOULLINK_EXTRA_SAVE_CHUNK_ID && currentSize > SOULLINK_SAVE_V1_SIZE) {
+        if (ValidateChunk(saveData, buf, idx, SOULLINK_SAVE_V1_SIZE)) {
+            *savenoOut = SaveArray_GetFooterSaveNo(buf, SOULLINK_SAVE_V1_SIZE);
+            return TRUE;
+        }
+    }
+    *savenoOut = 0u;
+    return FALSE;
+}
+
 int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *probeBuf, u32 bufSize) {
     const struct ExtraSaveChunkHeader *hdr;
     u32 dataSize;
@@ -964,12 +985,10 @@ int WriteExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *data, void *p
     Sys_SetSleepDisableFlag(1);
 
     readOk0 = FlashLoadChunkNonFatal(sector0 * SAVE_SECTOR_SIZE, probeBuf, size);
-    valid0 = readOk0 && ValidateChunk(saveData, probeBuf, idx, dataSize);
-    saveno0 = valid0 ? SaveArray_GetFooterSaveNo(probeBuf, dataSize) : 0u;
+    valid0 = readOk0 && ValidateExtraChunkWithLegacy(saveData, probeBuf, idx, dataSize, &saveno0);
 
     readOk1 = FlashLoadChunkNonFatal(sector1 * SAVE_SECTOR_SIZE, probeBuf, size);
-    valid1 = readOk1 && ValidateChunk(saveData, probeBuf, idx, dataSize);
-    saveno1 = valid1 ? SaveArray_GetFooterSaveNo(probeBuf, dataSize) : 0u;
+    valid1 = readOk1 && ValidateExtraChunkWithLegacy(saveData, probeBuf, idx, dataSize, &saveno1);
 
     if (!readOk0 || !readOk1) {
         // Card read failed on at least one mirror; defer the checkpoint rather than
@@ -1141,12 +1160,10 @@ BOOL ReadExtraSaveChunkNonFatal(SaveData *saveData, int idx, void *outBuf, void 
     }
 
     read0 = FlashLoadChunkNonFatal(hdr->sector * SAVE_SECTOR_SIZE, outBuf, size);
-    valid0 = read0 && ValidateChunk(saveData, outBuf, idx, dataSize);
-    saveno0 = valid0 ? SaveArray_GetFooterSaveNo(outBuf, dataSize) : 0u;
+    valid0 = read0 && ValidateExtraChunkWithLegacy(saveData, outBuf, idx, dataSize, &saveno0);
 
     read1 = FlashLoadChunkNonFatal((hdr->sector + 64) * SAVE_SECTOR_SIZE, tmpBuf, size);
-    valid1 = read1 && ValidateChunk(saveData, tmpBuf, idx, dataSize);
-    saveno1 = valid1 ? SaveArray_GetFooterSaveNo(tmpBuf, dataSize) : 0u;
+    valid1 = read1 && ValidateExtraChunkWithLegacy(saveData, tmpBuf, idx, dataSize, &saveno1);
 
     if (valid0 && !valid1) {
         if (ret_p != NULL) {

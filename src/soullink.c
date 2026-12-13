@@ -180,11 +180,13 @@ static int SoulLink_UpsertMon(SoulLinkMonRecord *list, u16 *countPtr, const Soul
         return idx;
     }
 
-    // Array full: prefer evicting an already-released mon, otherwise oldest non-party entry
+    // Array full: prefer evicting an already-released mon without pending directives,
+    // otherwise oldest non-party entry without pending directives.
     evictIdx = -1;
     oldestTick = 0u;
     for (i = 0u; i < SOULLINK_MAX_TRACKED_MONS; i++) {
-        if (list[i].location == SL_LOC_RELEASED) {
+        if (list[i].location == SL_LOC_RELEASED
+            && (list[i].flags & (SL_MON_FLAG_PENDING_RELEASE | SL_MON_FLAG_PENDING_DEATH)) == 0u) {
             evictIdx = (int)i;
             break;
         }
@@ -192,9 +194,21 @@ static int SoulLink_UpsertMon(SoulLinkMonRecord *list, u16 *countPtr, const Soul
     if (evictIdx < 0) {
         for (i = 0u; i < SOULLINK_MAX_TRACKED_MONS; i++) {
             if (list[i].location == SL_LOC_PARTY
+                || (list[i].flags & (SL_MON_FLAG_PENDING_RELEASE | SL_MON_FLAG_PENDING_DEATH)) != 0u
                 || (list[i].location == SL_LOC_FAINTED_DEAD
                     && list[i].boxIdx == 0xFFu
                     && list[i].slotIdx < PARTY_SIZE)) {
+                continue;
+            }
+            if (evictIdx < 0 || list[i].lastUpdateTick < oldestTick) {
+                oldestTick = list[i].lastUpdateTick;
+                evictIdx = (int)i;
+            }
+        }
+    }
+    if (evictIdx < 0) {
+        for (i = 0u; i < SOULLINK_MAX_TRACKED_MONS; i++) {
+            if ((list[i].flags & (SL_MON_FLAG_PENDING_RELEASE | SL_MON_FLAG_PENDING_DEATH)) != 0u) {
                 continue;
             }
             if (evictIdx < 0 || list[i].lastUpdateTick < oldestTick) {
@@ -214,6 +228,17 @@ static int SoulLink_UpsertMon(SoulLinkMonRecord *list, u16 *countPtr, const Soul
         }
     }
 
+    // Shift trailing entries left and append the new catch at the tail so
+    // array order preserves FIFO catch order across save loads and full snapshots.
+    for (i = (u16)evictIdx; i + 1u < SOULLINK_MAX_TRACKED_MONS; i++) {
+        list[i] = list[i + 1u];
+        if (list == sSoulLinkState.save.localMons) {
+            sSoulLinkState.localCatchSeq[i] = sSoulLinkState.localCatchSeq[i + 1u];
+        } else if (list == sSoulLinkState.save.partnerMons) {
+            sSoulLinkState.partnerCatchSeq[i] = sSoulLinkState.partnerCatchSeq[i + 1u];
+        }
+    }
+    evictIdx = (int)(SOULLINK_MAX_TRACKED_MONS - 1u);
     list[evictIdx] = *rec;
     if (list == sSoulLinkState.save.localMons) {
         sSoulLinkState.localCatchSeq[evictIdx] = ++sSoulLinkState.nextCatchSeq;
@@ -1149,6 +1174,13 @@ static void SoulLink_EvaluateLinks(void) {
             return;
         }
 
+        pairNum = (localCount < partnerCount) ? localCount : partnerCount;
+        // Reject oversized initial links before shuffling or scheduling any releases
+        // so neither roster loses non-excess Pokemon due to pair table capacity.
+        if (pairNum > SOULLINK_MAX_PAIRS) {
+            return;
+        }
+
         // If either trainer already has >1 Pokemon at initial link, shuffle both pools randomly.
         if (localCount > 1u || partnerCount > 1u) {
             u32 seed = sSoulLinkState.frameTick
@@ -1169,10 +1201,6 @@ static void SoulLink_EvaluateLinks(void) {
             }
         }
 
-        pairNum = (localCount < partnerCount) ? localCount : partnerCount;
-        if (pairNum > SOULLINK_MAX_PAIRS) {
-            pairNum = SOULLINK_MAX_PAIRS;
-        }
         for (i = 0u; i < pairNum && sSoulLinkState.save.pairCount < SOULLINK_MAX_PAIRS; i++) {
             const SoulLinkMonRecord *lm = &sSoulLinkState.save.localMons[localPool[i]];
             const SoulLinkMonRecord *pm = &sSoulLinkState.save.partnerMons[partnerPool[i]];
@@ -2677,8 +2705,7 @@ static void SoulLink_CopyValidatedSave(const SoulLinkSaveData *loadedBuf) {
 }
 
 static BOOL SoulLink_ReadFlashSave(SaveData *saveData, u32 curTid, int *readStatusOut) {
-    int statusV2 = LOAD_STATUS_NOT_EXIST;
-    int statusV1 = LOAD_STATUS_NOT_EXIST;
+    int status = LOAD_STATUS_NOT_EXIST;
     BOOL readOk;
 
     readOk = ReadExtraSaveChunkNonFatal(
@@ -2687,45 +2714,17 @@ static BOOL SoulLink_ReadFlashSave(SaveData *saveData, u32 curTid, int *readStat
         sSoulLinkFlashBuf,
         sSoulLinkFlashScratch,
         sizeof(sSoulLinkFlashBuf),
-        &statusV2
+        &status
     );
-    if (readOk && statusV2 == LOAD_STATUS_IS_GOOD) {
+    *readStatusOut = status;
+    if (readOk && status == LOAD_STATUS_IS_GOOD) {
         const SoulLinkSaveData *loadedBuf = (const SoulLinkSaveData *)sSoulLinkFlashBuf;
         if (loadedBuf->magic == SOULLINK_SAVE_MAGIC
-            && loadedBuf->version == SOULLINK_SAVE_VERSION
+            && (loadedBuf->version == SOULLINK_SAVE_VERSION || loadedBuf->version == SOULLINK_SAVE_VERSION_V1)
             && (loadedBuf->localTrainerId == 0u || curTid == 0u || loadedBuf->localTrainerId == curTid)) {
             SoulLink_CopyValidatedSave(loadedBuf);
-            *readStatusOut = LOAD_STATUS_IS_GOOD;
             return TRUE;
         }
-    }
-
-    // Fallback: validate legacy v1 Flash mirrors at the v1 footer offset before migrating.
-    readOk = ReadExtraSaveChunkNonFatal(
-        saveData,
-        SOULLINK_EXTRA_SAVE_CHUNK_ID,
-        sSoulLinkFlashBuf,
-        sSoulLinkFlashScratch,
-        SOULLINK_FLASH_V1_BUF_SIZE,
-        &statusV1
-    );
-    if (readOk && statusV1 == LOAD_STATUS_IS_GOOD) {
-        const SoulLinkSaveData *loadedBuf = (const SoulLinkSaveData *)sSoulLinkFlashBuf;
-        if (loadedBuf->magic == SOULLINK_SAVE_MAGIC
-            && loadedBuf->version == SOULLINK_SAVE_VERSION_V1
-            && (loadedBuf->localTrainerId == 0u || curTid == 0u || loadedBuf->localTrainerId == curTid)) {
-            SoulLink_CopyValidatedSave(loadedBuf);
-            *readStatusOut = LOAD_STATUS_IS_GOOD;
-            return TRUE;
-        }
-    }
-
-    if (statusV2 == LOAD_STATUS_TOTAL_FAIL && statusV1 == LOAD_STATUS_TOTAL_FAIL) {
-        *readStatusOut = LOAD_STATUS_TOTAL_FAIL;
-    } else if (statusV2 == LOAD_STATUS_NOT_EXIST || statusV1 == LOAD_STATUS_NOT_EXIST) {
-        *readStatusOut = LOAD_STATUS_NOT_EXIST;
-    } else {
-        *readStatusOut = statusV2;
     }
     return FALSE;
 }
@@ -2958,6 +2957,9 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
         sSoulLinkState.fullSyncNeeded = FALSE;
         sSoulLinkState.handshakePending = FALSE;
         sSoulLinkState.partyUpdatePending = FALSE;
+        sSoulLinkState.partnerSnapshotCommitted = FALSE;
+        sSoulLinkState.linkStageActive = FALSE;
+        sSoulLinkState.linkSyncInProgress = FALSE;
         return;
     }
 
@@ -3003,6 +3005,7 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
             sSoulLinkState.partyUpdatePending = FALSE;
             sSoulLinkState.linkStageActive = FALSE;
             sSoulLinkState.linkSyncInProgress = FALSE;
+            sSoulLinkState.partnerSnapshotCommitted = FALSE;
         }
         if (!prevPartner && sSoulLinkState.partnerOnline) {
             SoulLink_BeginFullSync(saveData);
