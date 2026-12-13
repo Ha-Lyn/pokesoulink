@@ -40,6 +40,7 @@ try:
         RelayStatusPayload,
         SL_BRIDGE_FLAG_PARTNER_ONLINE,
         SL_BRIDGE_FLAG_RELAY_CONNECTED,
+        SL_LINK_SYNC_FLAG_LAST_CHUNK,
         SL_MAILBOX_HEADER_SIZE,
         SL_MAILBOX_RING_SIZE,
         SL_MAILBOX_RX_OFFSET,
@@ -89,6 +90,7 @@ except ImportError:
         RelayStatusPayload,
         SL_BRIDGE_FLAG_PARTNER_ONLINE,
         SL_BRIDGE_FLAG_RELAY_CONNECTED,
+        SL_LINK_SYNC_FLAG_LAST_CHUNK,
         SL_MAILBOX_HEADER_SIZE,
         SL_MAILBOX_RING_SIZE,
         SL_MAILBOX_RX_OFFSET,
@@ -534,6 +536,16 @@ class BridgeStateTracker:
         }
         self.link_revision: int = 0
         self.links: list[dict[str, Any]] = []
+        self._link_stage: Optional[dict[str, Any]] = None
+
+    def reset_link_state(self) -> None:
+        """Clear committed and staged link state on a new ROM session."""
+        had_state = bool(self.links or self.link_revision != 0 or self._link_stage is not None)
+        self.link_revision = 0
+        self.links = []
+        self._link_stage = None
+        if had_state and self.state_file is not None:
+            self.save_json()
 
     def observe(self, direction: str, header: SoulLinkPacketHeader, payload: Any) -> bool:
         """Update tracked mirror state. Returns True if persistent mirror changed."""
@@ -583,11 +595,34 @@ class BridgeStateTracker:
 
         elif isinstance(payload, LinkSyncPayload):
             if payload.start_index == 0:
-                self.links = []
-            self.link_revision = max(self.link_revision, payload.link_revision)
-            for entry in payload.entries:
-                self.links.append(entry.to_dict())
-            changed = True
+                self._link_stage = {
+                    "link_revision": payload.link_revision,
+                    "leader_trainer_id": payload.leader_trainer_id,
+                    "total_entries": payload.total_entries,
+                    "next_index": 0,
+                    "entries": [],
+                }
+            elif (
+                self._link_stage is None
+                or self._link_stage["link_revision"] != payload.link_revision
+                or self._link_stage["leader_trainer_id"] != payload.leader_trainer_id
+                or self._link_stage["total_entries"] != payload.total_entries
+                or self._link_stage["next_index"] != payload.start_index
+            ):
+                self._link_stage = None
+            if self._link_stage is not None:
+                for entry in payload.entries:
+                    self._link_stage["entries"].append(entry.to_dict())
+                self._link_stage["next_index"] += len(payload.entries)
+                if (payload.flags & SL_LINK_SYNC_FLAG_LAST_CHUNK) != 0:
+                    if (
+                        self._link_stage["next_index"] == self._link_stage["total_entries"]
+                        and payload.link_revision >= self.link_revision
+                    ):
+                        self.link_revision = payload.link_revision
+                        self.links = self._link_stage["entries"]
+                        changed = True
+                    self._link_stage = None
 
         if changed and self.state_file is not None:
             self.save_json()
@@ -852,6 +887,7 @@ class SoulLinkBridge:
         )
         self._rx_pending.clear()
         self._awaiting_room_handshake = None
+        self.tracker.reset_link_state()
         self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG, 0)

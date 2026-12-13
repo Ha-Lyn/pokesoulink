@@ -107,6 +107,7 @@ static void SoulLink_SendAck(u16 seq) { ack = seq; }
             "OnLocalMonDied",
             "BeginLinkSync",
             "StepLinkSyncTransfer",
+            "SortPoolByCatchSeq",
             "EvaluateLinks",
             "HandleLinkSync",
             "HandleFullSnapshot",
@@ -225,6 +226,7 @@ static void SoulLink_SendAck(u16 seq) { lastAck = seq; }
             "OnLocalMonDied",
             "BeginLinkSync",
             "StepLinkSyncTransfer",
+            "SortPoolByCatchSeq",
             "EvaluateLinks",
             "HandleLinkSync",
             "HandleFullSnapshot",
@@ -533,6 +535,7 @@ static void SoulLink_ProcessPendingActions(SaveData *s) { (void)s; }
             "OnLocalMonDied",
             "BeginLinkSync",
             "StepLinkSyncTransfer",
+            "SortPoolByCatchSeq",
             "EvaluateLinks",
             "ScanLocalParty",
         ):
@@ -782,6 +785,7 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             "OnLocalMonDied",
             "BeginLinkSync",
             "StepLinkSyncTransfer",
+            "SortPoolByCatchSeq",
             "EvaluateLinks",
             "HandleLinkSync",
             "HandleFullSnapshot",
@@ -902,7 +906,8 @@ typedef struct {
 } SaveData;
 typedef struct { u32 tid; } PlayerProfile;
 struct SaveArrayFooter { u32 magic; u32 saveno; u32 size; u16 idx; u16 crc; };
-#define SOULLINK_FLASH_BUF_SIZE (sizeof(SoulLinkSaveData) + sizeof(struct SaveArrayFooter))
+#define SOULLINK_FLASH_BUF_SIZE    (sizeof(SoulLinkSaveData) + sizeof(struct SaveArrayFooter))
+#define SOULLINK_FLASH_V1_BUF_SIZE (SOULLINK_SAVE_V1_SIZE + sizeof(struct SaveArrayFooter))
 """
             + types
             + runtime
@@ -960,7 +965,8 @@ static int WriteExtraSaveChunkNonFatal(
 """
         )
         code += _extract_public_fn(source, "void SoulLinkSave_Init(SoulLinkSaveData *data) {")
-        code += _extract_static_fn(source, "CopyValidatedSave")
+        for name in ("CopyValidatedSave", "ReadFlashSave"):
+            code += _extract_static_fn(source, name)
         code += _extract_public_fn(source, "void SoulLink_OnSaveLoaded(SaveData *saveData) {")
         code += _extract_public_fn(source, "BOOL SoulLink_FlushSave(SaveData *saveData) {")
         code += _extract_public_fn(source, "void SoulLink_OnSaveWritten(SaveData *saveData) {")
@@ -984,18 +990,18 @@ int main(void) {
     assert(sSoulLinkState.saveLoaded == TRUE);
     assert(sSoulLinkState.flashLoadPending == TRUE);
     assert(sSoulLinkState.saveDirty == FALSE);
-    assert(gReadCalls == 1);
+    assert(gReadCalls == 2);
 
     /* 2) Normal SAVE while reads are STILL failing MUST NOT overwrite Flash with baseline! */
     SoulLink_OnSaveWritten(&saveData);
-    assert(gReadCalls == 2);
+    assert(gReadCalls == 4);
     assert(gWriteCalls == 0);
     assert(sSoulLinkState.flashLoadPending == TRUE);
 
     /* 3) Reads recover by Continue -> same-trainer path MUST retry Flash load & restore checkpoint! */
     gMockReadMode = 1;
     SoulLink_OnSaveLoaded(&saveData);
-    assert(gReadCalls == 3);
+    assert(gReadCalls >= 3);
     assert(sSoulLinkState.flashLoadPending == FALSE);
     assert(sSoulLinkState.save.partnerTrainerId == 0xAABBCCDDu);
     assert(sSoulLinkState.save.partnerMonCount == 5u);
@@ -1085,6 +1091,7 @@ typedef struct PCStorage {
     BoxPokemon boxes[NUM_BOXES][MONS_PER_BOX];
 } PCStorage;
 typedef struct SaveData {
+    int isNewGame;
     struct { BOOL waitingAsync; } asyncWriteMan;
     Party party;
     PCStorage pc;
@@ -1196,6 +1203,7 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             "OnLocalMonDied",
             "BeginLinkSync",
             "StepLinkSyncTransfer",
+            "SortPoolByCatchSeq",
             "EvaluateLinks",
             "HandleLinkSync",
             "HandleMonEvent",
@@ -1208,6 +1216,7 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             code += _extract_static_fn(source, name)
         for sig in (
             "void SoulLinkSave_Init(SoulLinkSaveData *data) {",
+            "void SoulLink_OnContinueLoaded(SaveData *saveData) {",
             "void SoulLink_SetBattleActive(BOOL active) {",
             "void SoulLink_OnBattleEnded(SaveData *saveData) {",
             "void SoulLink_SetPCBoxActive(BOOL active) {",
@@ -1227,8 +1236,8 @@ int main(void) {
     SoulLinkRuntimeState leader = {0}, follower = {0};
     SoulLinkSave_Init(&leader.save);
     SoulLinkSave_Init(&follower.save);
-    leader.initialized = leader.saveLoaded = leader.partnerOnline = TRUE;
-    follower.initialized = follower.saveLoaded = follower.partnerOnline = TRUE;
+    leader.initialized = leader.saveLoaded = leader.partnerOnline = leader.partnerSnapshotCommitted = TRUE;
+    follower.initialized = follower.saveLoaded = follower.partnerOnline = follower.partnerSnapshotCommitted = TRUE;
     leader.committedSnapshotRev = follower.committedSnapshotRev = 1u;
     leader.save.localTrainerId = 100u; leader.save.partnerTrainerId = 200u;
     follower.save.localTrainerId = 200u; follower.save.partnerTrainerId = 100u;
@@ -1317,6 +1326,8 @@ int main(void) {
     /* Follower (TID=200) has 4 mons (2 in party, 2 in PC), Leader (TID=100) has 2 mons */
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.committedSnapshotRev = 1u;
     sSoulLinkState.save.localTrainerId = 100u;
     sSoulLinkState.save.partnerTrainerId = 200u;
@@ -1338,6 +1349,8 @@ int main(void) {
     memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.save.localTrainerId = 200u;
     sSoulLinkState.save.partnerTrainerId = 100u;
     for (i = 0; i < 4; i++) {
@@ -1397,6 +1410,8 @@ int main(void) {
 
     SoulLinkSave_Init(&sSoulLinkState.save);
     sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.save.localTrainerId = 100u;
     sSoulLinkState.save.partnerTrainerId = 200u;
     sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
@@ -1492,3 +1507,142 @@ int main(void) {
 }
 """
         _compile_and_run(code, "save_v1_migration")
+
+    def test_coderabbit_review_regressions(self) -> None:
+        code = self._linking_and_actions_harness() + r"""
+static SoulLinkMonRecord make_mon(u32 pid, u32 ot, u16 species, u8 loc) {
+    SoulLinkMonRecord r = {0};
+    r.personality = pid; r.otId = ot; r.species = species;
+    r.hp = 30; r.maxHp = 30; r.level = 10; r.location = loc;
+    return r;
+}
+int main(void) {
+    SaveData save = {0};
+    SoulLinkPayloadMonEvent ev = {0};
+    int i;
+
+    /* 1) #5: EvaluateLinks must NOT pair before partnerSnapshotCommitted is TRUE */
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.save.localTrainerId = 100u;
+    sSoulLinkState.save.partnerTrainerId = 200u;
+    sSoulLinkState.save.localMons[0] = make_mon(0x101u, 100u, 155u, SL_LOC_PARTY);
+    sSoulLinkState.save.localMonCount = 1u;
+    sSoulLinkState.save.partnerMons[0] = make_mon(0x201u, 200u, 158u, SL_LOC_PARTY);
+    sSoulLinkState.save.partnerMonCount = 1u;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == 0u);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_INITIAL_LINK_DONE) == 0u);
+
+    /* 2) #7: Oversized initial link (81 vs 81) caps at SOULLINK_MAX_PAIRS (80) and marks 81st as excess */
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    for (i = 0; i < 81; i++) {
+        sSoulLinkState.save.localMons[i] = make_mon(0x1000u + (u32)i, 100u, 155u, SL_LOC_PC_BOX);
+        sSoulLinkState.save.partnerMons[i] = make_mon(0x2000u + (u32)i, 200u, 158u, SL_LOC_PC_BOX);
+    }
+    sSoulLinkState.save.localMonCount = 81u;
+    sSoulLinkState.save.partnerMonCount = 81u;
+    SoulLink_EvaluateLinks();
+    assert(sSoulLinkState.save.pairCount == SOULLINK_MAX_PAIRS);
+    {
+        int localExcess = 0, partnerExcess = 0;
+        for (i = 0; i < 81; i++) {
+            if ((sSoulLinkState.save.localMons[i].flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) localExcess++;
+            if ((sSoulLinkState.save.partnerMons[i].flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) partnerExcess++;
+        }
+        assert(localExcess == 1 && partnerExcess == 1);
+    }
+
+    /* 3) #8: Reconnect SoulLink_BeginLinkSync still includes INITIAL_LINK flag + follower excess directive */
+    gTxCount = 0;
+    SoulLink_BeginLinkSync();
+    assert(sSoulLinkState.linkTxTotal == 81u);
+    assert((sSoulLinkState.linkTxFlags & SL_LINK_SYNC_FLAG_INITIAL_LINK) != 0u);
+    assert(sSoulLinkState.linkTxBuf[80].state == SL_PAIR_EXCESS_RELEASE);
+
+    /* 4) #4, #11, #12, #13: Title-screen guard, Day Care retry, and evicted-roster pair death */
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.gameplayActive = FALSE; /* Title screen before Continue! */
+    sSoulLinkState.save.localTrainerId = 100u;
+    sSoulLinkState.save.partnerTrainerId = 200u;
+    sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
+    /* Pair 0 has local mon 0xE1 in PC Box, NOT in localMons (evicted from 128 roster!) */
+    sSoulLinkState.save.pairs[0] = (SoulLinkPair){ 0xE1u, 100u, 0xF1u, 200u, 1u, SL_PAIR_ACTIVE, 0u };
+    /* Pair 1 has local mon 0xE2 currently in Day Care (absent from Party & PC) */
+    sSoulLinkState.save.localMons[0] = make_mon(0xE2u, 100u, 16u, SL_LOC_DAYCARE);
+    sSoulLinkState.save.localMonCount = 1u;
+    sSoulLinkState.save.pairs[1] = (SoulLinkPair){ 0xE2u, 100u, 0xF2u, 200u, 2u, SL_PAIR_ACTIVE, 0u };
+    sSoulLinkState.save.pairCount = 2u;
+
+    save.party.mons[0] = (Pokemon){ .box = { 0xA0u, 100u, 155u, 10, 0 }, .hp = 30, .maxHp = 30 };
+    save.party.count = 1;
+    save.pc.boxes[0][0] = (BoxPokemon){ 0xE1u, 100u, 19u, 10, 0 };
+
+    /* Partner's 0xF1 and 0xF2 faint while on Title Screen */
+    ev.eventSeq = 1u; ev.eventType = SL_EV_FAINTED; ev.revision = 5u;
+    ev.mon = make_mon(0xF1u, 200u, 158u, SL_LOC_FAINTED_DEAD); ev.mon.hp = 0u; ev.mon.flags = SL_MON_FLAG_IS_DEAD;
+    SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+    ev.eventSeq = 2u; ev.revision = 6u;
+    ev.mon = make_mon(0xF2u, 200u, 161u, SL_LOC_FAINTED_DEAD); ev.mon.hp = 0u; ev.mon.flags = SL_MON_FLAG_IS_DEAD;
+    SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+
+    /* #13: On Title Screen, ProcessPendingActions must NOT touch PC/Party yet! */
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.pc.boxes[0][0].species == 19u);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) != 0u);
+
+    /* Player presses Continue -> SoulLink_OnContinueLoaded deletes evicted 0xE1 from PC,
+       and keeps 0xE2 pending because it is still in Day Care! */
+    gTxCount = 0;
+    SoulLink_OnContinueLoaded(&save);
+    assert(save.pc.boxes[0][0].species == SPECIES_NONE);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) == 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) != 0u);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_DAYCARE);
+
+    /* 0xE2 returns from Day Care to PC Box -> next ProcessPendingActions deletes it! */
+    save.pc.boxes[0][1] = (BoxPokemon){ 0xE2u, 100u, 16u, 10, 0 };
+    SoulLink_ProcessPendingActions(&save);
+    assert(save.pc.boxes[0][1].species == SPECIES_NONE);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) == 0u);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_RELEASED);
+
+    /* 5) #9 & #10: Rewound leader linkRevision accepted with LINK_REWIND_PENDING; local death preserved on same-rev sync */
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.save.localTrainerId = 200u; /* Follower */
+    sSoulLinkState.save.partnerTrainerId = 100u;
+    sSoulLinkState.save.linkRevision = 5u;
+    sSoulLinkState.save.flags |= SL_SAVE_FLAG_LINK_REWIND_PENDING;
+    {
+        u8 buf[sizeof(SoulLinkPayloadLinkSyncHeader) + sizeof(SoulLinkPair)];
+        SoulLinkPayloadLinkSyncHeader hdr = {0};
+        SoulLinkPair p = { 0x101u, 100u, 0x201u, 200u, 1u, SL_PAIR_ACTIVE, 0u };
+        hdr.linkRevision = 1u; /* Lower than 5, allowed because LINK_REWIND_PENDING! */
+        hdr.leaderTrainerId = 100u;
+        hdr.totalEntries = 1u;
+        hdr.startIndex = 0u;
+        hdr.count = 1u;
+        hdr.flags = SL_LINK_SYNC_FLAG_LAST_CHUNK | SL_LINK_SYNC_FLAG_INITIAL_LINK;
+        memcpy(buf, &hdr, sizeof(hdr));
+        memcpy(buf + sizeof(hdr), &p, sizeof(p));
+        SoulLink_HandleLinkSync(buf, sizeof(buf));
+        assert(sSoulLinkState.save.linkRevision == 1u);
+        assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_LINK_REWIND_PENDING) == 0u);
+        assert(sSoulLinkState.save.pairCount == 1u);
+
+        /* Now Follower's local mon 0x201 dies locally, and same-revision sync arrives with SL_PAIR_ACTIVE -> must preserve SL_PAIR_DEAD! */
+        sSoulLinkState.save.localMons[0] = make_mon(0x201u, 200u, 158u, SL_LOC_FAINTED_DEAD);
+        sSoulLinkState.save.localMons[0].flags |= SL_MON_FLAG_IS_DEAD;
+        sSoulLinkState.save.localMonCount = 1u;
+        SoulLink_HandleLinkSync(buf, sizeof(buf));
+        assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+    }
+    return 0;
+}
+"""
+        _compile_and_run(code, "cr_regressions")

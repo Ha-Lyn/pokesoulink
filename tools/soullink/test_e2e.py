@@ -4499,6 +4499,42 @@ dofile(script_path)
             self.assertEqual(len(mirrored.get("links", [])), 2)
             self.assertEqual(mirrored["links"][0]["state_name"], "ACTIVE")
             self.assertEqual(mirrored["links"][1]["state_name"], "EXCESS_RELEASE")
+
+            # #14: Partial multi-chunk LinkSync (start=0, no LAST) must NOT overwrite committed state_b
+            partial_pkt = LinkSyncPayload(
+                link_revision=4,
+                leader_trainer_id=0x00000064,
+                total_entries=2,
+                start_index=0,
+                count=1,
+                flags=0,  # NOT LAST!
+                entries=[pair],
+            )
+            bridge_b.tracker.observe("RX", SoulLinkPacketHeader(pkt_type=SL_PKT_LINK_SYNC, seq=8), partial_pkt)
+            after_partial = json.loads(state_b.read_text())
+            self.assertEqual(after_partial["link_revision"], 3)
+            self.assertEqual(len(after_partial["links"]), 2)
+
+            # Complete chunk 2 (start=1, LAST) -> commits rev=4 atomically!
+            final_pkt = LinkSyncPayload(
+                link_revision=4,
+                leader_trainer_id=0x00000064,
+                total_entries=2,
+                start_index=1,
+                count=1,
+                flags=SL_LINK_SYNC_FLAG_LAST_CHUNK,
+                entries=[excess],
+            )
+            bridge_b.tracker.observe("RX", SoulLinkPacketHeader(pkt_type=SL_PKT_LINK_SYNC, seq=9), final_pkt)
+            after_complete = json.loads(state_b.read_text())
+            self.assertEqual(after_complete["link_revision"], 4)
+            self.assertEqual(len(after_complete["links"]), 2)
+
+            # #15: ROM reset clears link mirror cleanly
+            bridge_b.tracker.reset_link_state()
+            after_reset = json.loads(state_b.read_text())
+            self.assertEqual(after_reset["link_revision"], 0)
+            self.assertEqual(after_reset["links"], [])
         finally:
             await bridge_a.stop()
             await bridge_b.stop()
