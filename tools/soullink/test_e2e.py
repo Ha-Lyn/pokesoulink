@@ -31,6 +31,7 @@ try:
         FullSnapshotPayload,
         HandshakePayload,
         HeartbeatPayload,
+        LinkSyncPayload,
         MailboxHeader,
         MonEventPayload,
         PartyUpdatePayload,
@@ -104,6 +105,7 @@ try:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_HEARTBEAT,
+        SL_PKT_LINK_SYNC,
         SL_PKT_MAGIC,
         SL_PKT_MON_EVENT,
         SL_PKT_PARTY_UPDATE,
@@ -116,8 +118,13 @@ try:
         SL_ROOM_CODE_MAX_CHARS,
         SL_SNAPSHOT_FLAG_IS_LAST_CHUNK,
         SL_SNAPSHOT_MAX_COUNT,
+        SL_LINK_SYNC_FLAG_INITIAL_LINK,
+        SL_LINK_SYNC_FLAG_LAST_CHUNK,
+        SL_PAIR_ACTIVE,
+        SL_PAIR_EXCESS_RELEASE,
         SoulLinkMonRecord,
         SoulLinkPacketHeader,
+        SoulLinkPair,
         advance_ring_idx,
         decode_trainer_name,
         encode_room_code,
@@ -140,6 +147,7 @@ except ImportError:
         FullSnapshotPayload,
         HandshakePayload,
         HeartbeatPayload,
+        LinkSyncPayload,
         MailboxHeader,
         MonEventPayload,
         PartyUpdatePayload,
@@ -213,6 +221,7 @@ except ImportError:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_HEARTBEAT,
+        SL_PKT_LINK_SYNC,
         SL_PKT_MAGIC,
         SL_PKT_MON_EVENT,
         SL_PKT_PARTY_UPDATE,
@@ -225,8 +234,13 @@ except ImportError:
         SL_ROOM_CODE_MAX_CHARS,
         SL_SNAPSHOT_FLAG_IS_LAST_CHUNK,
         SL_SNAPSHOT_MAX_COUNT,
+        SL_LINK_SYNC_FLAG_INITIAL_LINK,
+        SL_LINK_SYNC_FLAG_LAST_CHUNK,
+        SL_PAIR_ACTIVE,
+        SL_PAIR_EXCESS_RELEASE,
         SoulLinkMonRecord,
         SoulLinkPacketHeader,
+        SoulLinkPair,
         advance_ring_idx,
         decode_trainer_name,
         encode_room_code,
@@ -4398,6 +4412,98 @@ dofile(script_path)
         finally:
             backend.detach()
             rom_a.close()
+
+    async def test_link_sync_packet_roundtrip_relay_forward_and_state_file(self) -> None:
+        """Verify SL_PKT_LINK_SYNC packs, forwards through relay, and mirrors to --state-file."""
+        pair = SoulLinkPair(
+            local_personality=0x11112222,
+            local_ot_id=0x00000064,
+            partner_personality=0x33334444,
+            partner_ot_id=0x000000C8,
+            link_id=1,
+            state=SL_PAIR_ACTIVE,
+            flags=0,
+        )
+        excess = SoulLinkPair(
+            local_personality=0,
+            local_ot_id=0,
+            partner_personality=0x55556666,
+            partner_ot_id=0x000000C8,
+            link_id=0,
+            state=SL_PAIR_EXCESS_RELEASE,
+            flags=0,
+        )
+        pkt = LinkSyncPayload(
+            link_revision=3,
+            leader_trainer_id=0x00000064,
+            total_entries=2,
+            start_index=0,
+            count=2,
+            flags=SL_LINK_SYNC_FLAG_INITIAL_LINK | SL_LINK_SYNC_FLAG_LAST_CHUNK,
+            entries=[pair, excess],
+        )
+        raw = pack_packet(pkt, pkt_type=SL_PKT_LINK_SYNC, seq=7)
+        hdr, decoded = unpack_packet(raw)
+        self.assertEqual(hdr.pkt_type, SL_PKT_LINK_SYNC)
+        self.assertIsInstance(decoded, LinkSyncPayload)
+        assert isinstance(decoded, LinkSyncPayload)
+        self.assertEqual(decoded.link_revision, 3)
+        self.assertEqual(decoded.leader_trainer_id, 0x00000064)
+        self.assertEqual(len(decoded.entries), 2)
+        self.assertEqual(decoded.entries[0].local_personality, 0x11112222)
+        self.assertEqual(decoded.entries[1].state, SL_PAIR_EXCESS_RELEASE)
+        self.assertIn("LINK_SYNC", format_packet_summary(hdr, decoded, direction="TX"))
+
+        # Forward through real localhost relay between two bridges and verify state_file mirror
+        tmpdir = Path(self._tmpdir.name)
+        state_b = tmpdir / "state_b_links.json"
+        rom_a = SimulatedRomInstance(tmpdir / "link_a.bin", tmpdir / "link_a.sav", trainer_id=100, trainer_name="A")
+        rom_b = SimulatedRomInstance(tmpdir / "link_b.bin", tmpdir / "link_b.sav", trainer_id=200, trainer_name="B")
+        bridge_a = SoulLinkBridge(
+            backend=MmapFileBackend(rom_a.mailbox_path),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="link-sync-room",
+            poll_interval=0.01,
+        )
+        bridge_b = SoulLinkBridge(
+            backend=MmapFileBackend(rom_b.mailbox_path),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="link-sync-room",
+            poll_interval=0.01,
+            state_file=state_b,
+        )
+        await bridge_a.start()
+        await bridge_b.start()
+        try:
+            for _ in range(150):
+                rom_a.tick()
+                rom_b.tick()
+                if rom_a.partner_online and rom_b.partner_online:
+                    break
+                await asyncio.sleep(0.02)
+            self.assertTrue(rom_a.partner_online and rom_b.partner_online)
+            rom_a._send_packet(pkt, SL_PKT_LINK_SYNC)
+
+            mirrored: dict = {}
+            for _ in range(150):
+                rom_a.tick()
+                rom_b.tick()
+                if state_b.exists():
+                    mirrored = json.loads(state_b.read_text())
+                    if mirrored.get("link_revision") == 3:
+                        break
+                await asyncio.sleep(0.02)
+            self.assertEqual(mirrored.get("link_revision"), 3)
+            self.assertEqual(len(mirrored.get("links", [])), 2)
+            self.assertEqual(mirrored["links"][0]["state_name"], "ACTIVE")
+            self.assertEqual(mirrored["links"][1]["state_name"], "EXCESS_RELEASE")
+        finally:
+            await bridge_a.stop()
+            await bridge_b.stop()
+            rom_a.close()
+            rom_b.close()
 
 
 if __name__ == "__main__":

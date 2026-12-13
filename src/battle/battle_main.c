@@ -65,6 +65,7 @@
 #include "screen_fade_legacy.h"
 #include "sound_playback.h"
 #include "sound_system.h"
+#include "soullink.h"
 #include "swap_3d_buffers.h"
 #include "sys_task_api.h"
 #include "system.h"
@@ -257,6 +258,7 @@ void Battle_BattleInit(OverlayManager *manager) {
     u32 gender;
 
     paletteSize = GetMainBgPlttSize();
+    SoulLink_SetBattleActive(TRUE);
     MIi_CpuClear16(0, GetMainBgPlttAddr(), paletteSize);
     paletteSize = GetSubBgPlttSize();
     MIi_CpuClear16(0, GetSubBgPlttAddr(), paletteSize);
@@ -386,6 +388,9 @@ void Battle_BattleExit(OverlayManager *man) {
     int i;
 
     setup->randSeed = battleSystem->randTemp;
+    if ((setup->battleType & (BATTLE_TYPE_LINK | BATTLE_TYPE_FRONTIER | BATTLE_TYPE_TUTORIAL | BATTLE_TYPE_PAL_PARK)) != 0) {
+        SoulLink_SetBattleActive(FALSE);
+    }
     setup->battleSpecial = battleSystem->battleSpecial;
     if (!(battleSystem->battleSpecial & BATTLE_SPECIAL_RECORDING)) {
         BattleRecord_StoreSetup(setup);

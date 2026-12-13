@@ -33,6 +33,7 @@ try:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_HEARTBEAT,
+        SL_PKT_LINK_SYNC,
         SL_PKT_MON_EVENT,
         SL_PKT_PARTY_UPDATE,
         SL_PKT_RELAY_STATUS,
@@ -51,6 +52,7 @@ except ImportError:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_HEARTBEAT,
+        SL_PKT_LINK_SYNC,
         SL_PKT_MON_EVENT,
         SL_PKT_PARTY_UPDATE,
         SL_PKT_RELAY_STATUS,
@@ -76,6 +78,7 @@ FORWARDABLE_PACKET_TYPES = frozenset(
         int(SL_PKT_MON_EVENT),
         int(SL_PKT_ACK),
         int(SL_PKT_HEARTBEAT),
+        int(SL_PKT_LINK_SYNC),
     }
 )
 

@@ -33,6 +33,7 @@ class PacketType(IntEnum):
     ACK = 5
     HEARTBEAT = 6
     RELAY_STATUS = 7
+    LINK_SYNC = 8
 
 
 # Aliases matching C enum names
@@ -43,6 +44,7 @@ SL_PKT_MON_EVENT = PacketType.MON_EVENT
 SL_PKT_ACK = PacketType.ACK
 SL_PKT_HEARTBEAT = PacketType.HEARTBEAT
 SL_PKT_RELAY_STATUS = PacketType.RELAY_STATUS
+SL_PKT_LINK_SYNC = PacketType.LINK_SYNC
 
 # ---------------------------------------------------------------------------
 # Pokemon Record Constants
@@ -57,6 +59,29 @@ SL_MON_FLAG_GENDER_MASK = 0x0060
 SL_MON_FLAG_IS_EGG = 0x0080
 SL_MON_FLAG_IS_SHINY = 0x0100
 SL_MON_FLAG_IS_DEAD = 0x0200
+SL_MON_FLAG_PENDING_DEATH = 0x0400
+SL_MON_FLAG_PENDING_RELEASE = 0x0800
+
+
+class PairState(IntEnum):
+    NONE = 0
+    ACTIVE = 1
+    DEAD = 2
+    RELEASED = 3
+    EXCESS_RELEASE = 4
+
+
+SL_PAIR_NONE = PairState.NONE
+SL_PAIR_ACTIVE = PairState.ACTIVE
+SL_PAIR_DEAD = PairState.DEAD
+SL_PAIR_RELEASED = PairState.RELEASED
+SL_PAIR_EXCESS_RELEASE = PairState.EXCESS_RELEASE
+
+SL_PAIR_FMT = "<IIIIHBB"
+SL_PAIR_SIZE = struct.calcsize(SL_PAIR_FMT)  # 20 bytes
+SL_LINK_SYNC_MAX_COUNT = 20
+SL_LINK_SYNC_FLAG_LAST_CHUNK = 0x01
+SL_LINK_SYNC_FLAG_INITIAL_LINK = 0x02
 
 
 class MonLocation(IntEnum):
@@ -127,6 +152,9 @@ SL_HEARTBEAT_SIZE = struct.calcsize(SL_HEARTBEAT_FMT)  # 8 bytes
 SL_RELAY_STATUS_FMT = "<BBH"
 SL_RELAY_STATUS_SIZE = struct.calcsize(SL_RELAY_STATUS_FMT)  # 4 bytes
 
+SL_LINK_SYNC_HDR_FMT = "<IIHHBBH"
+SL_LINK_SYNC_HDR_SIZE = struct.calcsize(SL_LINK_SYNC_HDR_FMT)  # 16 bytes
+
 # ---------------------------------------------------------------------------
 # RAM Mailbox Constants & Field Offsets (Total: 0x2060 = 8288 bytes)
 # ---------------------------------------------------------------------------
@@ -187,6 +215,8 @@ assert SL_MON_EVENT_SIZE == 40
 assert SL_ACK_SIZE == 8
 assert SL_HEARTBEAT_SIZE == 8
 assert SL_RELAY_STATUS_SIZE == 4
+assert SL_PAIR_SIZE == 20
+assert SL_LINK_SYNC_HDR_SIZE == 16
 assert SL_MAILBOX_HEADER_SIZE == 0x0060
 assert SL_MAILBOX_TX_OFFSET + SL_MAILBOX_RING_SIZE == SL_MAILBOX_RX_OFFSET
 assert SL_MAILBOX_RX_OFFSET + SL_MAILBOX_RING_SIZE == SL_MAILBOX_TOTAL_SIZE
@@ -739,6 +769,113 @@ class RelayStatusPayload:
 
 
 @dataclass
+class SoulLinkPair:
+    local_personality: int = 0
+    local_ot_id: int = 0
+    partner_personality: int = 0
+    partner_ot_id: int = 0
+    link_id: int = 0
+    state: int = SL_PAIR_NONE
+    flags: int = 0
+
+    def pack(self) -> bytes:
+        return struct.pack(
+            SL_PAIR_FMT,
+            self.local_personality & 0xFFFFFFFF,
+            self.local_ot_id & 0xFFFFFFFF,
+            self.partner_personality & 0xFFFFFFFF,
+            self.partner_ot_id & 0xFFFFFFFF,
+            self.link_id & 0xFFFF,
+            int(self.state) & 0xFF,
+            self.flags & 0xFF,
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview, offset: int = 0) -> SoulLinkPair:
+        if len(data) - offset < SL_PAIR_SIZE:
+            raise ProtocolError("Truncated SoulLinkPair")
+        vals = struct.unpack_from(SL_PAIR_FMT, data, offset)
+        return cls(*vals)
+
+    def to_dict(self) -> dict[str, Any]:
+        try:
+            state_name = PairState(self.state).name
+        except ValueError:
+            state_name = str(self.state)
+        return {
+            "local_personality": self.local_personality,
+            "local_ot_id": self.local_ot_id,
+            "partner_personality": self.partner_personality,
+            "partner_ot_id": self.partner_ot_id,
+            "link_id": self.link_id,
+            "state": self.state,
+            "state_name": state_name,
+            "flags": self.flags,
+        }
+
+
+@dataclass
+class LinkSyncPayload:
+    link_revision: int = 0
+    leader_trainer_id: int = 0
+    total_entries: int = 0
+    start_index: int = 0
+    count: int = 0
+    flags: int = 0
+    pad: int = 0
+    entries: list[SoulLinkPair] = field(default_factory=list)
+
+    def pack(self) -> bytes:
+        count = len(self.entries) if self.count == 0 and self.entries else self.count
+        if count != len(self.entries):
+            raise ProtocolError(f"LinkSync count ({count}) != len(entries) ({len(self.entries)})")
+        if count > SL_LINK_SYNC_MAX_COUNT:
+            raise ProtocolError(
+                f"LinkSync count {count} exceeds max {SL_LINK_SYNC_MAX_COUNT}"
+            )
+        hdr = struct.pack(
+            SL_LINK_SYNC_HDR_FMT,
+            self.link_revision & 0xFFFFFFFF,
+            self.leader_trainer_id & 0xFFFFFFFF,
+            self.total_entries & 0xFFFF,
+            self.start_index & 0xFFFF,
+            count & 0xFF,
+            self.flags & 0xFF,
+            self.pad & 0xFFFF,
+        )
+        return hdr + b"".join(e.pack() for e in self.entries)
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> LinkSyncPayload:
+        if len(data) < SL_LINK_SYNC_HDR_SIZE:
+            raise ProtocolError("LinkSyncPayload header truncated")
+        link_rev, leader_tid, total_entries, start_idx, count, flags, pad = struct.unpack_from(
+            SL_LINK_SYNC_HDR_FMT, data, 0
+        )
+        if count > SL_LINK_SYNC_MAX_COUNT:
+            raise ProtocolError(f"LinkSync count {count} exceeds max {SL_LINK_SYNC_MAX_COUNT}")
+        expected_len = SL_LINK_SYNC_HDR_SIZE + count * SL_PAIR_SIZE
+        if len(data) != expected_len:
+            raise ProtocolError(
+                f"LinkSyncPayload size mismatch: expected {expected_len}, got {len(data)}"
+            )
+        entries = [
+            SoulLinkPair.unpack(data, SL_LINK_SYNC_HDR_SIZE + i * SL_PAIR_SIZE)
+            for i in range(count)
+        ]
+        return cls(
+            link_revision=link_rev,
+            leader_trainer_id=leader_tid,
+            total_entries=total_entries,
+            start_index=start_idx,
+            count=count,
+            flags=flags,
+            pad=pad,
+            entries=entries,
+        )
+
+
+@dataclass
 class MailboxHeader:
     magic0: int = SL_MAILBOX_MAGIC0
     magic1: int = SL_MAILBOX_MAGIC1
@@ -850,6 +987,7 @@ PayloadType = (
     | AckPayload
     | HeartbeatPayload
     | RelayStatusPayload
+    | LinkSyncPayload
 )
 
 _PAYLOAD_DECODERS: dict[int, type] = {
@@ -860,6 +998,7 @@ _PAYLOAD_DECODERS: dict[int, type] = {
     SL_PKT_ACK: AckPayload,
     SL_PKT_HEARTBEAT: HeartbeatPayload,
     SL_PKT_RELAY_STATUS: RelayStatusPayload,
+    SL_PKT_LINK_SYNC: LinkSyncPayload,
 }
 
 _PAYLOAD_TO_PKT_TYPE: dict[type, PacketType] = {
@@ -996,5 +1135,12 @@ def format_packet_summary(
         return (
             f"{base} relay={payload.connected_to_relay} "
             f"partnerOnline={payload.partner_online} peers={payload.peer_count}"
+        )
+    if isinstance(payload, LinkSyncPayload):
+        last = " LAST" if (payload.flags & SL_LINK_SYNC_FLAG_LAST_CHUNK) else ""
+        init = " INITIAL" if (payload.flags & SL_LINK_SYNC_FLAG_INITIAL_LINK) else ""
+        return (
+            f"{base} linkRev={payload.link_revision} leader=0x{payload.leader_trainer_id:08X} "
+            f"entries={payload.start_index}+{payload.count}/{payload.total_entries}{init}{last}"
         )
     return f"{base} payload={payload!r}"

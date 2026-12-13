@@ -32,6 +32,7 @@ try:
     from .protocol import (
         FullSnapshotPayload,
         HandshakePayload,
+        LinkSyncPayload,
         MailboxHeader,
         MonEventPayload,
         PartyUpdatePayload,
@@ -80,6 +81,7 @@ except ImportError:
     from protocol import (  # type: ignore[no-redef]
         FullSnapshotPayload,
         HandshakePayload,
+        LinkSyncPayload,
         MailboxHeader,
         MonEventPayload,
         PartyUpdatePayload,
@@ -530,6 +532,8 @@ class BridgeStateTracker:
             "party": [],
             "roster": {},
         }
+        self.link_revision: int = 0
+        self.links: list[dict[str, Any]] = []
 
     def observe(self, direction: str, header: SoulLinkPacketHeader, payload: Any) -> bool:
         """Update tracked mirror state. Returns True if persistent mirror changed."""
@@ -577,6 +581,14 @@ class BridgeStateTracker:
                         target["party"][idx] = mon_dict
             changed = True
 
+        elif isinstance(payload, LinkSyncPayload):
+            if payload.start_index == 0:
+                self.links = []
+            self.link_revision = max(self.link_revision, payload.link_revision)
+            for entry in payload.entries:
+                self.links.append(entry.to_dict())
+            changed = True
+
         if changed and self.state_file is not None:
             self.save_json()
         return changed
@@ -590,6 +602,8 @@ class BridgeStateTracker:
             "peer_count": self.peer_count,
             "local": self.local,
             "partner": self.partner,
+            "link_revision": self.link_revision,
+            "links": self.links,
         }
 
     def save_json(self) -> bool:

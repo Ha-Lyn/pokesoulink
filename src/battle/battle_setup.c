@@ -15,6 +15,7 @@
 #include "save_local_field_data.h"
 #include "save_pokegear.h"
 #include "save_wifi_history.h"
+#include "soullink.h"
 #include "sys_flags.h"
 #include "system.h"
 #include "communication_command.h"
@@ -431,8 +432,10 @@ void BattleSetup_CopyResultsToSaveData(BattleSetup *setup, FieldSystem *fieldSys
     FieldSystem_DepositBattleMoneyToMomsSavings(fieldSystem, profile, setup->profile[BATTLER_PLAYER]);
     PlayerProfile_Copy(setup->profile[BATTLER_PLAYER], profile);
     Party_Copy(setup->party[BATTLER_PLAYER], party);
+    SoulLink_OnBattleEnded(fieldSystem->saveData);
     Save_Bag_Copy(setup->bag, bag);
     Pokedex_Copy(setup->pokedex, pokedex);
+    SoulLink_OnBattleEnded(fieldSystem->saveData);
 
     balls_ptr = NULL;
     vars_flags = Save_VarsFlags_Get(fieldSystem->saveData);
@@ -458,6 +461,7 @@ void BattleSetup_CopyPokedexToSaveData(BattleSetup *setup, FieldSystem *fieldSys
     pokedex = Save_Pokedex_Get(fieldSystem->saveData);
 
     Pokedex_Copy(setup->pokedex, pokedex);
+    SoulLink_OnBattleEnded(fieldSystem->saveData);
 }
 
 static const Terrain sBattleBgTerrains[] = {
