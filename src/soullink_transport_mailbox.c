@@ -14,6 +14,7 @@ typedef char sl_assert_room_code_max[(SOULLINK_ROOM_CODE_MAX_CHARS == (SOULLINK_
 #define SOULLINK_RING_MASK        (SOULLINK_RING_SIZE - 1u)
 
 SoulLinkMailbox gSoulLinkMailbox __attribute__((aligned(32)));
+static u32 sPolledAckGen = 0u;
 
 static void RingWriteBytes(u8 *ring, u32 writeIdx, const u8 *src, u32 len) {
     u32 firstChunk;
@@ -60,12 +61,14 @@ void SoulLinkTransport_Init(void) {
     gSoulLinkMailbox.version = SOULLINK_MAILBOX_VERSION;
     gSoulLinkMailbox.ringSize = SOULLINK_RING_SIZE;
     gSoulLinkMailbox.sessionGen = ((u32)OS_GetTick() ^ 0xA55A1337u) | 1u;
+    sPolledAckGen = 0u;
     DC_FlushRange(&gSoulLinkMailbox, sizeof(gSoulLinkMailbox));
 }
 
 void SoulLinkTransport_FlushRx(void) {
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
-    if (gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen) {
+    if (gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen
+        || sPolledAckGen != gSoulLinkMailbox.sessionGen) {
         return;
     }
     gSoulLinkMailbox.rxReadIdx = gSoulLinkMailbox.rxWriteIdx & SOULLINK_RING_MASK;
@@ -83,6 +86,7 @@ void SoulLinkTransport_BumpSessionGen(void) {
     gSoulLinkMailbox.sessionGen = nextGen;
     gSoulLinkMailbox.txWriteIdx = 0u;
     gSoulLinkMailbox.rxReadIdx = 0u;
+    sPolledAckGen = 0u;
     DC_FlushRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
 }
 
@@ -103,6 +107,7 @@ void SoulLinkTransport_Poll(
 
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
     bridgeSynced = (gSoulLinkMailbox.bridgeAckGen == gSoulLinkMailbox.sessionGen);
+    sPolledAckGen = bridgeSynced ? gSoulLinkMailbox.sessionGen : 0u;
 
     if (bridgeFlagsOut != NULL) {
         *bridgeFlagsOut = bridgeSynced ? gSoulLinkMailbox.bridgeFlags : 0u;
@@ -193,7 +198,8 @@ BOOL SoulLinkTransport_RecvPacket(SoulLinkPacketHeader *hdrOut, void *payloadOut
 
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
 
-    if (gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen) {
+    if (gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen
+        || sPolledAckGen != gSoulLinkMailbox.sessionGen) {
         return FALSE;
     }
 

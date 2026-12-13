@@ -235,45 +235,66 @@ int main(void) {
     SoulLink_UpsertMon(sSoulLinkState.save.partnerMons, &sSoulLinkState.save.partnerMonCount, &futureMon);
     assert(sSoulLinkState.save.partnerMonCount == 2u);
 
-    /* Partner restored an older save (rev=3, nextEventSeq=4) */
+    /* Partner restored an older save (rev=10, nextEventSeq=11) while receiver had dead mon at rev=20, seq=20 */
+    sSoulLinkState.save.partnerRevision = 20u;
+    sSoulLinkState.save.partnerLastRecvSeq = 20u;
+    sSoulLinkState.committedSnapshotRev = 20u;
+    sSoulLinkState.save.partnerMons[0].flags |= SL_MON_FLAG_IS_DEAD;
+    sSoulLinkState.save.partnerMons[0].location = SL_LOC_FAINTED_DEAD;
+    sSoulLinkState.save.partnerMons[0].lastUpdateTick = 20u;
+
     hs.protoVersion = SOULLINK_PROTO_VERSION;
     hs.trainerId = 0x11223344u;
-    hs.localRevision = 3u;
-    hs.localNextEventSeq = 4u;
+    hs.localRevision = 10u;
+    hs.localNextEventSeq = 11u;
     SoulLink_HandleHandshake((const u8 *)&hs, sizeof(hs));
-    assert(sSoulLinkState.partnerHistoryRewound == TRUE);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) != 0u);
     /* Must NOT lower persisted partnerRevision or partnerLastRecvSeq before snapshot commits */
-    assert(sSoulLinkState.save.partnerRevision == 10u);
-    assert(sSoulLinkState.save.partnerLastRecvSeq == 10u);
+    assert(sSoulLinkState.save.partnerRevision == 20u);
+    assert(sSoulLinkState.save.partnerLastRecvSeq == 20u);
 
-    /* Simulate saving to flash and cold-restarting (losing runtime partnerHistoryRewound) */
+    /* Simulate saving to flash and cold-restarting (losing all runtime-only state) */
     savedFlash = sSoulLinkState.save;
     memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
     sSoulLinkState.save = savedFlash;
-    assert(sSoulLinkState.partnerHistoryRewound == FALSE);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) != 0u);
 
-    /* Reconnect: partner sends the same rewound handshake + snapshot containing only starter */
+    /* While receiver was offline, sender progressed back to the EXACT SAME rev=20, seq=20
+     * on the new timeline with starter ALIVE and without futureMon! */
+    hs.localRevision = 20u;
+    hs.localNextEventSeq = 21u;
     SoulLink_HandleHandshake((const u8 *)&hs, sizeof(hs));
-    assert(sSoulLinkState.partnerHistoryRewound == TRUE);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) != 0u);
 
-    snapHdr.revision = 3u;
+    starter.flags = 0u;
+    starter.location = SL_LOC_PARTY;
+    snapHdr.revision = 20u;
     snapHdr.totalMons = 1u;
     snapHdr.startIndex = 0u;
     snapHdr.count = 1u;
     snapHdr.flags = SL_SNAPSHOT_FLAG_LAST_CHUNK;
-    snapHdr.nextEventSeq = 4u;
+    snapHdr.nextEventSeq = 21u;
     memcpy(snapBuf, &snapHdr, sizeof(snapHdr));
     memcpy(snapBuf + sizeof(snapHdr), &starter, sizeof(starter));
     SoulLink_HandleFullSnapshot(snapBuf, sizeof(snapBuf));
 
-    /* Snapshot commit atomically purged abandoned futureMon and updated rev/seq together */
-    assert(sSoulLinkState.partnerHistoryRewound == FALSE);
+    /* Persisted rewind made replacement snapshot authoritative: abandoned futureMon & old death are gone */
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) == 0u);
     assert(sSoulLinkState.save.partnerMonCount == 1u);
     assert(sSoulLinkState.save.partnerMons[0].personality == 0xAAA1u);
-    assert(sSoulLinkState.save.partnerRevision == 3u);
-    assert(sSoulLinkState.committedSnapshotRev == 3u);
-    assert(sSoulLinkState.save.partnerLastRecvSeq == 3u);
-    assert(lastAck == 3u);
+    assert((sSoulLinkState.save.partnerMons[0].flags & SL_MON_FLAG_IS_DEAD) == 0u);
+    assert(sSoulLinkState.save.partnerRevision == 20u);
+    assert(sSoulLinkState.committedSnapshotRev == 20u);
+    assert(sSoulLinkState.save.partnerLastRecvSeq == 20u);
+    assert(lastAck == 20u);
+
+    /* Same-history reconnect (no rewind pending) STILL preserves sticky death at equal revision */
+    sSoulLinkState.save.partnerMons[0].flags |= SL_MON_FLAG_IS_DEAD;
+    sSoulLinkState.save.partnerMons[0].lastUpdateTick = 20u;
+    SoulLink_HandleHandshake((const u8 *)&hs, sizeof(hs));
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) == 0u);
+    SoulLink_HandleFullSnapshot(snapBuf, sizeof(snapBuf));
+    assert((sSoulLinkState.save.partnerMons[0].flags & SL_MON_FLAG_IS_DEAD) != 0u);
 
     /* Part 2: Sequence wrap 65535 -> 1 with 4 pending events (65532..65535) in outbox */
     memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
@@ -303,7 +324,7 @@ int main(void) {
     hs.localRevision = 65535u;
     hs.localNextEventSeq = 1u;
     SoulLink_HandleHandshake((const u8 *)&hs, sizeof(hs));
-    assert(sSoulLinkState.partnerHistoryRewound == FALSE);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) == 0u);
     assert(sSoulLinkState.save.partnerLastRecvSeq == 65531u);
 
     /* Emit event 1 while snapshot captured nextEventSeq=1 (covering up to 65535) */
@@ -631,27 +652,329 @@ int main(void) {
     assert(roomCode[0] == '\0');
     assert(SoulLinkTransport_GetBridgeFlags() == 0u);
 
-    /* Now bridge catches up: resets rxWriteIdx=0, updates roomCode/bridgeFlags, writes bridgeAckGen=sessionGen */
+    /* Major #1: bridge catches up MID-FRAME (after Poll saw unacked gen, before next Poll applies room) */
     gSoulLinkMailbox.rxWriteIdx = 0u;
     gSoulLinkMailbox.bridgeFlags = SL_BRIDGE_FLAG_RELAY_CONNECTED;
     strcpy(gSoulLinkMailbox.roomCode, "new-room");
     gSoulLinkMailbox.bridgeAckGen = gSoulLinkMailbox.sessionGen;
+    pktHdr.seq = 88u;
+    memcpy(gSoulLinkMailbox.rxBuf, &pktHdr, sizeof(pktHdr));
+    memset(gSoulLinkMailbox.rxBuf + sizeof(pktHdr), 0xB4u, 4u);
+    gSoulLinkMailbox.rxWriteIdx = sizeof(pktHdr) + 4u;
 
+    /* RecvPacket MUST remain closed for the rest of this frame until the next Poll observes the ACK & room! */
+    assert(SoulLinkTransport_RecvPacket(&outHdr, payloadOut, sizeof(payloadOut)) == FALSE);
+    assert(gSoulLinkMailbox.rxReadIdx == 0u);
+
+    /* Next frame: Poll observes bridgeAckGen == sessionGen and delivers "new-room" + bridgeFlags */
     SoulLinkTransport_Poll(0u, 0u, 0u, 0u, 0u, 0u, 0u, NULL, &bridgeFlags, roomCode);
     assert(bridgeFlags == SL_BRIDGE_FLAG_RELAY_CONNECTED);
     assert(strcmp(roomCode, "new-room") == 0);
-    assert(SoulLinkTransport_RecvPacket(&outHdr, payloadOut, sizeof(payloadOut)) == FALSE);
 
-    /* Fresh packet written after bridgeAckGen == sessionGen IS delivered */
-    pktHdr.seq = 99u;
-    memcpy(gSoulLinkMailbox.rxBuf, &pktHdr, sizeof(pktHdr));
-    memset(gSoulLinkMailbox.rxBuf + sizeof(pktHdr), 0xA5u, 4u);
-    gSoulLinkMailbox.rxWriteIdx = sizeof(pktHdr) + 4u;
+    /* Now RX opens and delivers the queued packet after the frame has applied "new-room"! */
     assert(SoulLinkTransport_RecvPacket(&outHdr, payloadOut, sizeof(payloadOut)) == TRUE);
-    assert(outHdr.seq == 99u);
-    assert(payloadOut[0] == 0xA5u);
+    assert(outHdr.seq == 88u);
+    assert(payloadOut[0] == 0xB4u);
+    assert(SoulLinkTransport_RecvPacket(&outHdr, payloadOut, sizeof(payloadOut)) == FALSE);
     return 0;
 }
 """
         )
         _compile_and_run(code, "transport_gate")
+
+    def test_full_roster_catch_during_snapshot_converges(self) -> None:
+        """Major #2: eviction/catch during a full snapshot restarts transfer so both rosters converge identically."""
+        source, types, runtime = self._soullink_base_harness()
+        code = (
+            r"""
+#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef int16_t s16;
+typedef uint32_t u32;
+typedef int BOOL, SaveData;
+enum {FALSE, TRUE, PLAYER_NAME_LENGTH=7, PARTY_SIZE=6, SPECIES_NONE=0};
+#define MI_CpuClear8(dst,n) memset(dst,0,n)
+#define MI_CpuCopy8(src,dst,n) memcpy(dst,src,n)
+#define SoulLink_MarkDirty()
+#define SoulLink_SendHandshake(x)
+#define SoulLink_SendPartyUpdate()
+#define SoulLink_ReplayOutbox(x)
+"""
+            + types
+            + runtime
+            + r"""
+} SoulLinkRuntimeState;
+static SoulLinkRuntimeState sSoulLinkState;
+static u16 lastAck;
+static u16 lastTxLen;
+static u8 lastTxType;
+static void SoulLink_SendAck(u16 seq) { lastAck = seq; }
+static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void *payload, u16 len) {
+    (void)flags; (void)seq; (void)payload;
+    lastTxType = type;
+    lastTxLen = len;
+    return TRUE;
+}
+"""
+        )
+        for name in (
+            "AllocTxSeq",
+            "AllocEventSeq",
+            "PrevEventSeq",
+            "FindMonIndex",
+            "UpsertMon",
+            "OutboxPush",
+            "OutboxAckUpTo",
+            "EmitLocalEvent",
+            "BeginFullSync",
+            "StepSnapshotTransfer",
+            "UpdatePartnerPartyFromEvent",
+            "HandleFullSnapshot",
+            "HandleMonEvent",
+        ):
+            code += _extract_static_fn(source, name)
+
+        code += r"""
+int main(void) {
+    /* Fill localMons to full 128 capacity: C at idx 0 (tick=100), older A at idx 1 (tick=1), rest ticks 200+ */
+    sSoulLinkState.save.localNextEventSeq = 50u;
+    sSoulLinkState.save.localRevision = 50u;
+    sSoulLinkState.partnerOnline = TRUE;
+    for (u16 i = 0u; i < SOULLINK_MAX_TRACKED_MONS; i++) {
+        SoulLinkMonRecord r = {0};
+        r.personality = 0x1000u + i;
+        r.otId = 0x42u;
+        r.species = (u16)(1u + (i % 150u));
+        r.location = SL_LOC_PC_BOX;
+        r.lastUpdateTick = (i == 0u) ? 100u : ((i == 1u) ? 1u : (200u + i));
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &r);
+    }
+    assert(sSoulLinkState.save.localMonCount == SOULLINK_MAX_TRACKED_MONS);
+
+    /* Start full sync and stream chunk 0 (contains both C=0x1000 and A=0x1001) */
+    SoulLink_BeginFullSync(NULL);
+    SoulLink_StepSnapshotTransfer();
+    assert(lastTxType == SL_PKT_FULL_SNAPSHOT);
+    SoulLink_HandleFullSnapshot(sSoulLinkState.txScratch, lastTxLen);
+    assert(sSoulLinkState.snapshotStageActive == TRUE);
+    assert(sSoulLinkState.snapshotNextIdx == SOULLINK_SNAPSHOT_CHUNK_MAX);
+
+    /* Mid-snapshot catch of B=0x9999 evicts oldest A=0x1001 and queues event 50 */
+    {
+        SoulLinkMonRecord monB = {0};
+        monB.personality = 0x9999u;
+        monB.otId = 0x42u;
+        monB.species = 25u;
+        monB.location = SL_LOC_PC_BOX;
+        monB.lastUpdateTick = 500u;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &monB);
+        assert(sSoulLinkState.snapshotRestartNeeded == TRUE);
+        SoulLink_EmitLocalEvent(SL_EV_CAUGHT, &monB);
+    }
+
+    /* Next StepSnapshotTransfer MUST restart from startIndex=0 with updated roster, rev=51, nextSeq=51 */
+    SoulLink_StepSnapshotTransfer();
+    assert(sSoulLinkState.snapshotRestartNeeded == FALSE);
+    assert(sSoulLinkState.snapshotNextIdx == SOULLINK_SNAPSHOT_CHUNK_MAX);
+    assert(sSoulLinkState.snapshotTxRevision == 51u);
+    assert(sSoulLinkState.snapshotTxNextSeq == 51u);
+    SoulLink_HandleFullSnapshot(sSoulLinkState.txScratch, lastTxLen);
+
+    /* Finish streaming all remaining chunks of the restarted snapshot */
+    while (sSoulLinkState.snapshotInProgress) {
+        SoulLink_StepSnapshotTransfer();
+        SoulLink_HandleFullSnapshot(sSoulLinkState.txScratch, lastTxLen);
+    }
+
+    /* Receiver MUST converge to the exact same 128 identities: C and B present, evicted A absent! */
+    assert(sSoulLinkState.save.partnerMonCount == SOULLINK_MAX_TRACKED_MONS);
+    assert(SoulLink_FindMonIndex(sSoulLinkState.save.partnerMons, sSoulLinkState.save.partnerMonCount, 0x1000u, 0x42u) >= 0);
+    assert(SoulLink_FindMonIndex(sSoulLinkState.save.partnerMons, sSoulLinkState.save.partnerMonCount, 0x9999u, 0x42u) >= 0);
+    assert(SoulLink_FindMonIndex(sSoulLinkState.save.partnerMons, sSoulLinkState.save.partnerMonCount, 0x1001u, 0x42u) < 0);
+    assert(lastAck == 50u);
+    SoulLink_OutboxAckUpTo(lastAck);
+    assert(sSoulLinkState.save.outboxCount == 0u);
+
+    /* Eviction outside an active snapshot must set fullSyncNeeded so FrameUpdate triggers BeginFullSync */
+    {
+        SoulLinkMonRecord monD = {0};
+        monD.personality = 0x8888u;
+        monD.otId = 0x42u;
+        monD.species = 133u;
+        monD.location = SL_LOC_PC_BOX;
+        monD.lastUpdateTick = 600u;
+        assert(sSoulLinkState.snapshotInProgress == FALSE);
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &monD);
+        assert(sSoulLinkState.fullSyncNeeded == TRUE);
+    }
+    return 0;
+}
+"""
+        _compile_and_run(code, "full_roster_converge")
+
+    def test_transient_flash_read_fail_preserves_unread_checkpoint(self) -> None:
+        """Major #4: LOAD_STATUS_TOTAL_FAIL keeps load pending, blocks baseline overwrite, and recovers when reads succeed."""
+        source, types, runtime = self._soullink_base_harness()
+        code = (
+            r"""
+#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef int16_t s16;
+typedef uint32_t u32;
+typedef int BOOL;
+enum {
+    FALSE = 0,
+    TRUE = 1,
+    PLAYER_NAME_LENGTH = 7,
+    PARTY_SIZE = 6,
+    SPECIES_NONE = 0,
+    LOAD_STATUS_NOT_EXIST = 0,
+    LOAD_STATUS_IS_GOOD = 1,
+    LOAD_STATUS_TOTAL_FAIL = 3,
+    WRITE_STATUS_SUCCESS = 2,
+    WRITE_STATUS_NEXT = 1
+};
+#define MI_CpuClear8(dst,n) memset(dst,0,n)
+#define MI_CpuCopy8(src,dst,n) memcpy(dst,src,n)
+
+typedef struct { int waitingAsync; } AsyncWriteMan;
+typedef struct {
+    int isNewGame;
+    AsyncWriteMan asyncWriteMan;
+} SaveData;
+typedef struct { u32 tid; } PlayerProfile;
+struct SaveArrayFooter { u32 magic; u32 saveno; u32 size; u16 idx; u16 crc; };
+#define SOULLINK_FLASH_BUF_SIZE (sizeof(SoulLinkSaveData) + sizeof(struct SaveArrayFooter))
+"""
+            + types
+            + runtime
+            + r"""
+} SoulLinkRuntimeState;
+static SoulLinkRuntimeState sSoulLinkState;
+static u8 sSoulLinkFlashBuf[SOULLINK_FLASH_BUF_SIZE];
+static u8 sSoulLinkFlashScratch[SOULLINK_FLASH_BUF_SIZE];
+
+static PlayerProfile gProfile = { 0x12345678u };
+static SoulLinkSaveData gFlashCheckpoint;
+static int gMockReadMode = 0; /* 0=TOTAL_FAIL, 1=IS_GOOD, 2=NOT_EXIST */
+static int gReadCalls = 0;
+static int gWriteCalls = 0;
+static SoulLinkSaveData gLastWritten;
+
+static PlayerProfile *Save_PlayerData_GetProfile(SaveData *s) { (void)s; return &gProfile; }
+static u32 PlayerProfile_GetTrainerID(PlayerProfile *p) { return p->tid; }
+static BOOL Save_FlashChipIsDetected(SaveData *s) { (void)s; return TRUE; }
+static BOOL Save_FileExists(SaveData *s) { (void)s; return TRUE; }
+static void SoulLink_FlushRamStateIfDirty(void) { sSoulLinkState.ramStateDirty = FALSE; }
+static void SoulLink_HydrateLocalBaseline(SaveData *s) {
+    (void)s;
+    sSoulLinkState.save.localTrainerId = gProfile.tid;
+}
+static void SoulLink_BeginFullSync(SaveData *s) { (void)s; }
+static BOOL SoulLink_SendHandshake(SaveData *s) { (void)s; return TRUE; }
+
+static BOOL ReadExtraSaveChunkNonFatal(
+    SaveData *s, int idx, void *outBuf, void *tmpBuf, u32 bufSize, int *ret_p
+) {
+    (void)s; (void)idx; (void)tmpBuf; (void)bufSize;
+    gReadCalls++;
+    if (gMockReadMode == 1) {
+        memcpy(outBuf, &gFlashCheckpoint, sizeof(gFlashCheckpoint));
+        *ret_p = LOAD_STATUS_IS_GOOD;
+        return TRUE;
+    }
+    if (gMockReadMode == 2) {
+        *ret_p = LOAD_STATUS_NOT_EXIST;
+        return FALSE;
+    }
+    *ret_p = LOAD_STATUS_TOTAL_FAIL;
+    return FALSE;
+}
+
+static int WriteExtraSaveChunkNonFatal(
+    SaveData *s, int idx, void *inBuf, void *tmpBuf, u32 bufSize
+) {
+    (void)s; (void)idx; (void)tmpBuf; (void)bufSize;
+    gWriteCalls++;
+    memcpy(&gLastWritten, inBuf, sizeof(gLastWritten));
+    return WRITE_STATUS_SUCCESS;
+}
+"""
+        )
+        code += _extract_public_fn(source, "void SoulLinkSave_Init(SoulLinkSaveData *data) {")
+        code += _extract_static_fn(source, "CopyValidatedSave")
+        code += _extract_public_fn(source, "void SoulLink_OnSaveLoaded(SaveData *saveData) {")
+        code += _extract_public_fn(source, "BOOL SoulLink_FlushSave(SaveData *saveData) {")
+        code += _extract_public_fn(source, "void SoulLink_OnSaveWritten(SaveData *saveData) {")
+
+        code += r"""
+int main(void) {
+    SaveData saveData = {0};
+
+    /* Prepare an intact Flash checkpoint with partner data and a pending outbox entry */
+    SoulLinkSave_Init(&gFlashCheckpoint);
+    gFlashCheckpoint.localTrainerId = 0x12345678u;
+    gFlashCheckpoint.partnerTrainerId = 0xAABBCCDDu;
+    gFlashCheckpoint.partnerMonCount = 5u;
+    gFlashCheckpoint.outboxCount = 2u;
+    strcpy(gFlashCheckpoint.roomCode, "johto-ok");
+
+    /* 1) Boot encounters transient LOAD_STATUS_TOTAL_FAIL */
+    sSoulLinkState.initialized = TRUE;
+    gMockReadMode = 0;
+    SoulLink_OnSaveLoaded(&saveData);
+    assert(sSoulLinkState.saveLoaded == TRUE);
+    assert(sSoulLinkState.flashLoadPending == TRUE);
+    assert(sSoulLinkState.saveDirty == FALSE);
+    assert(gReadCalls == 1);
+
+    /* 2) Normal SAVE while reads are STILL failing MUST NOT overwrite Flash with baseline! */
+    SoulLink_OnSaveWritten(&saveData);
+    assert(gReadCalls == 2);
+    assert(gWriteCalls == 0);
+    assert(sSoulLinkState.flashLoadPending == TRUE);
+
+    /* 3) Reads recover by Continue -> same-trainer path MUST retry Flash load & restore checkpoint! */
+    gMockReadMode = 1;
+    SoulLink_OnSaveLoaded(&saveData);
+    assert(gReadCalls == 3);
+    assert(sSoulLinkState.flashLoadPending == FALSE);
+    assert(sSoulLinkState.save.partnerTrainerId == 0xAABBCCDDu);
+    assert(sSoulLinkState.save.partnerMonCount == 5u);
+    assert(sSoulLinkState.save.outboxCount == 2u);
+    assert(strcmp(sSoulLinkState.save.roomCode, "johto-ok") == 0);
+
+    /* 4) Recovery directly at SAVE (when boot+Continue failed, then SAVE succeeds reading Flash) */
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    sSoulLinkState.initialized = TRUE;
+    gMockReadMode = 0;
+    SoulLink_OnSaveLoaded(&saveData);
+    assert(sSoulLinkState.flashLoadPending == TRUE);
+    gMockReadMode = 1;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(sSoulLinkState.flashLoadPending == FALSE);
+    assert(gWriteCalls == 1);
+    assert(gLastWritten.partnerTrainerId == 0xAABBCCDDu);
+    assert(gLastWritten.partnerMonCount == 5u);
+    assert(gLastWritten.outboxCount == 2u);
+
+    /* 5) Confirmed absent chunk (LOAD_STATUS_NOT_EXIST) initializes baseline and writes cleanly */
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    sSoulLinkState.initialized = TRUE;
+    gWriteCalls = 0;
+    gMockReadMode = 2;
+    SoulLink_OnSaveLoaded(&saveData);
+    assert(sSoulLinkState.flashLoadPending == FALSE);
+    assert(sSoulLinkState.saveDirty == TRUE);
+    SoulLink_OnSaveWritten(&saveData);
+    assert(gWriteCalls == 1);
+    return 0;
+}
+"""
+        _compile_and_run(code, "flash_recovery")

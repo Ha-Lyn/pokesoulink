@@ -167,6 +167,7 @@ SL_MB_OFF_PARTNER_STATE_PTR = 0x0050
 SL_MB_OFF_SESSION_GEN = 0x0054
 SL_MB_OFF_BRIDGE_ACK_GEN = 0x0058
 SL_MB_OFF_RESERVED = 0x005C
+SL_MB_OFF_CONFIRMED_ROOM_TAG = SL_MB_OFF_RESERVED
 SL_MB_OFF_TX_BUF = SL_MAILBOX_TX_OFFSET
 SL_MB_OFF_RX_BUF = SL_MAILBOX_RX_OFFSET
 
@@ -224,6 +225,17 @@ def encode_room_code(room_code: str) -> bytes:
     """Encode a room code (<= 15 ASCII chars) into 16 NUL-terminated bytes."""
     cleaned = validate_room_code(room_code)
     return cleaned.encode("ascii").ljust(SL_ROOM_CODE_LEN, b"\x00")
+
+
+def room_confirm_tag(room_code: str) -> int:
+    """Return a deterministic non-zero u32 tag for a ROM-confirmed room code (0 = unconfirmed)."""
+    if not room_code:
+        return 0
+    cleaned = validate_room_code(room_code)
+    h = 0x811C9DC5
+    for b in cleaned.encode("ascii"):
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h or 1
 
 
 def decode_room_code(raw: bytes) -> str:
@@ -751,6 +763,10 @@ class MailboxHeader:
     session_gen: int = 0
     bridge_ack_gen: int = 0
     reserved: int = 0
+
+    @property
+    def confirmed_room_tag(self) -> int:
+        return self.reserved & 0xFFFFFFFF
 
     def pack(self) -> bytes:
         return struct.pack(

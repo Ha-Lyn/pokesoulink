@@ -68,6 +68,7 @@ try:
         SL_MB_OFF_BRIDGE_ACK_GEN,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
+        SL_MB_OFF_CONFIRMED_ROOM_TAG,
         SL_MB_OFF_LOCAL_MON_COUNT,
         SL_MB_OFF_LOCAL_REVISION,
         SL_MB_OFF_LOCAL_TRAINER_ID,
@@ -127,6 +128,7 @@ try:
         ring_read_bytes,
         ring_used,
         ring_write_slices,
+        room_confirm_tag,
         unpack_packet,
         validate_room_code,
     )
@@ -175,6 +177,7 @@ except ImportError:
         SL_MB_OFF_BRIDGE_ACK_GEN,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
+        SL_MB_OFF_CONFIRMED_ROOM_TAG,
         SL_MB_OFF_LOCAL_MON_COUNT,
         SL_MB_OFF_LOCAL_REVISION,
         SL_MB_OFF_LOCAL_TRAINER_ID,
@@ -234,6 +237,7 @@ except ImportError:
         ring_read_bytes,
         ring_used,
         ring_write_slices,
+        room_confirm_tag,
         unpack_packet,
         validate_room_code,
     )
@@ -295,6 +299,7 @@ class SimulatedRomInstance:
         self._rom_heartbeat: int = 0
         self._last_bridge_flags: int = 0
         self.session_gen: int = 1
+        self._polled_ack_gen: int = 0
         self._handshaked_this_link: bool = False
         self._sent_handshake_to_partner: bool = False
         self._handshake_pending: bool = False
@@ -342,6 +347,7 @@ class SimulatedRomInstance:
     def soft_reset(self, preserve_bridge_fields: bool = False) -> None:
         """Simulate a ROM soft-reset bumping `sessionGen` and zeroing ROM rings."""
         self.session_gen = (self.session_gen + 1) & 0xFFFFFFFF or 1
+        self._polled_ack_gen = 0
         self._rom_heartbeat = 1
         self._tx_seq = 0
         self._last_bridge_flags = 0
@@ -501,7 +507,11 @@ class SimulatedRomInstance:
 
     def _drain_rx_frames(self) -> list[bytes]:
         frames: list[bytes] = []
-        if self._read_u32(SL_MB_OFF_BRIDGE_ACK_GEN) != self._read_u32(SL_MB_OFF_SESSION_GEN):
+        session_gen = self._read_u32(SL_MB_OFF_SESSION_GEN)
+        if (
+            self._read_u32(SL_MB_OFF_BRIDGE_ACK_GEN) != session_gen
+            or self._polled_ack_gen != session_gen
+        ):
             return frames
         rx_write = self._read_u32(SL_MB_OFF_RX_WRITE_IDX)
         rx_read = self._read_u32(SL_MB_OFF_RX_READ_IDX)
@@ -705,6 +715,7 @@ class SimulatedRomInstance:
 
         hdr = MailboxHeader.unpack(self._mm[:SL_MAILBOX_HEADER_SIZE])
         bridge_synced = hdr.bridge_ack_gen == hdr.session_gen
+        self._polled_ack_gen = hdr.session_gen if bridge_synced else 0
         eff_bridge_flags = hdr.bridge_flags if bridge_synced else 0
         eff_room_code = hdr.room_code if bridge_synced else ""
 
@@ -4213,6 +4224,177 @@ dofile(script_path)
             rom_a.tick()
             self.assertEqual(rom_a.room_code, "room-new")
             self.assertNotIn(stale_pid, rom_a.partner_roster)
+        finally:
+            backend.detach()
+            rom_a.close()
+
+    async def test_empty_room_override_to_explicit_room_fences_stale_saved_room_tx(self) -> None:
+        """Major #5: bridge with --room B after a no-room bridge (empty mailbox.roomCode) fences stale saved room-A TX."""
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "m5_mb_a.bin",
+            save_path=self.tmp / "m5_save_a.json",
+            trainer_id=0xA7000001,
+            trainer_name="GOLD",
+            room_code="room-A",
+        )
+        backend = MmapFileBackend(self.tmp / "m5_mb_a.bin")
+        self.addCleanup(backend.detach)
+        try:
+            self.assertTrue(backend.attach())
+            # Bridge 1 ran WITHOUT --room: bridgeAckGen == sessionGen, mailbox.roomCode == ""
+            bridge_no_room = SoulLinkBridge(
+                backend=backend,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room=None,
+            )
+            bridge_no_room._on_attach()
+            self.assertEqual(backend.read_header().room_code, "")
+            self.assertEqual(backend.read_header().bridge_ack_gen, rom_a.session_gen)
+
+            # ROM queued a HANDSHAKE("room-A") + room-A MON_EVENT while mailbox.roomCode is empty
+            rom_a._send_handshake()
+            rom_a._send_packet(
+                MonEventPayload(
+                    event_seq=1,
+                    event_type=SL_EVENT_CAUGHT,
+                    revision=1,
+                    mon=SoulLinkMonRecord(personality=0xA5001111, ot_id=rom_a.trainer_id, species=16),
+                ),
+                SL_PKT_MON_EVENT,
+            )
+
+            # User now starts Bridge 2 WITH --room room-B (same sessionGen, hdr.room_code == "")
+            bridge_b = SoulLinkBridge(
+                backend=backend,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room="room-B",
+            )
+            bridge_b._on_attach()
+            self.assertEqual(bridge_b._awaiting_room_handshake, "room-B")
+            self.assertEqual(backend.read_header().room_code, "room-B")
+
+            sent_frames: list[bytes] = []
+
+            async def _capture_send(frame: bytes) -> bool:
+                sent_frames.append(frame)
+                return True
+
+            bridge_b._relay_connected = True
+            bridge_b._send_tcp_frame = _capture_send  # type: ignore[method-assign]
+
+            # Draining MUST discard BOTH stale room-A HANDSHAKE and MON_EVENT (0 forwarded!)
+            self.assertEqual(await bridge_b._drain_tx_from_mailbox(), 0)
+            self.assertEqual(sent_frames, [])
+            self.assertEqual(bridge_b._awaiting_room_handshake, "room-B")
+
+            # ROM applies room-B and emits fresh HANDSHAKE("room-B") -> forwarded & confirmed!
+            backend.write_u32(SL_MB_OFF_BRIDGE_FLAGS, SL_BRIDGE_FLAG_RELAY_CONNECTED)
+            rom_a.tick()
+            self.assertEqual(rom_a.room_code, "room-B")
+            self.assertEqual(await bridge_b._drain_tx_from_mailbox(), 1)
+            self.assertIsNone(bridge_b._awaiting_room_handshake)
+            self.assertEqual(
+                backend.read_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG),
+                room_confirm_tag("room-B"),
+            )
+            hdr, payload = unpack_packet(sent_frames[0])
+            self.assertEqual(hdr.pkt_type, SL_PKT_HANDSHAKE)
+            assert isinstance(payload, HandshakePayload)
+            self.assertEqual(payload.room_code, "room-B")
+        finally:
+            backend.detach()
+            rom_a.close()
+
+    async def test_unfinished_room_switch_stays_fenced_across_bridge_restart(self) -> None:
+        """Major #6: an unfinished room-A -> room-B switch keeps TX fenced across bridge restarts until ROM confirms room-B."""
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "m6_mb_a.bin",
+            save_path=self.tmp / "m6_save_a.json",
+            trainer_id=0xA8000001,
+            trainer_name="GOLD",
+            room_code="room-A",
+        )
+        backend = MmapFileBackend(self.tmp / "m6_mb_a.bin")
+        self.addCleanup(backend.detach)
+        try:
+            self.assertTrue(backend.attach())
+            # Previous session confirmed room-A
+            backend.write_u32(SL_MB_OFF_BRIDGE_ACK_GEN, rom_a.session_gen)
+            backend.write_room_code("room-A")
+            backend.write_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG, room_confirm_tag("room-A"))
+
+            # Bridge 1 starts with --room room-B while emulator is PAUSED:
+            # writes roomCode="room-B", clears confirmedRoomTag=0, arms fence, then stops!
+            bridge_1 = SoulLinkBridge(
+                backend=backend,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room="room-B",
+            )
+            bridge_1._on_attach()
+            self.assertEqual(bridge_1._awaiting_room_handshake, "room-B")
+            self.assertEqual(backend.read_header().room_code, "room-B")
+            self.assertEqual(backend.read_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG), 0)
+
+            # Bridge 2 starts with --room room-B BEFORE emulator resumes:
+            # hdr.room_code is already "room-B", but confirmedRoomTag == 0 -> MUST still fence!
+            bridge_2 = SoulLinkBridge(
+                backend=backend,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room="room-B",
+            )
+            bridge_2._on_attach()
+            self.assertEqual(bridge_2._awaiting_room_handshake, "room-B")
+
+            # Emulator resumes: Lua copies pre-pause room-A HANDSHAKE + MON_EVENT to file before ROM switches
+            rom_a._send_packet(
+                HandshakePayload(trainer_id=rom_a.trainer_id, room_code="room-A"),
+                SL_PKT_HANDSHAKE,
+            )
+            rom_a._send_packet(
+                MonEventPayload(
+                    event_seq=1,
+                    event_type=SL_EVENT_CAUGHT,
+                    revision=1,
+                    mon=SoulLinkMonRecord(personality=0xA6001111, ot_id=rom_a.trainer_id, species=19),
+                ),
+                SL_PKT_MON_EVENT,
+            )
+
+            sent_frames: list[bytes] = []
+
+            async def _capture_send(frame: bytes) -> bool:
+                sent_frames.append(frame)
+                return True
+
+            bridge_2._relay_connected = True
+            bridge_2._send_tcp_frame = _capture_send  # type: ignore[method-assign]
+            self.assertEqual(await bridge_2._drain_tx_from_mailbox(), 0)
+            self.assertEqual(sent_frames, [])
+            self.assertEqual(bridge_2._awaiting_room_handshake, "room-B")
+
+            # ROM applies room-B and emits fresh HANDSHAKE("room-B") -> forwarded & confirmed
+            backend.write_u32(SL_MB_OFF_BRIDGE_FLAGS, SL_BRIDGE_FLAG_RELAY_CONNECTED)
+            rom_a.tick()
+            self.assertEqual(await bridge_2._drain_tx_from_mailbox(), 1)
+            self.assertIsNone(bridge_2._awaiting_room_handshake)
+            self.assertEqual(
+                backend.read_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG),
+                room_confirm_tag("room-B"),
+            )
+
+            # Bridge 3 restarts with --room room-B AFTER confirmation -> legitimate same-room reattach (no fence!)
+            bridge_3 = SoulLinkBridge(
+                backend=backend,
+                relay_host="127.0.0.1",
+                relay_port=self.port,
+                room="room-B",
+            )
+            bridge_3._on_attach()
+            self.assertIsNone(bridge_3._awaiting_room_handshake)
         finally:
             backend.detach()
             rom_a.close()

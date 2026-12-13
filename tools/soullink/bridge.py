@@ -48,6 +48,7 @@ try:
         SL_MB_OFF_BRIDGE_ACK_GEN,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
+        SL_MB_OFF_CONFIRMED_ROOM_TAG,
         SL_MB_OFF_ROM_HEARTBEAT,
         SL_MB_OFF_ROOM_CODE,
         SL_MB_OFF_RX_READ_IDX,
@@ -70,6 +71,7 @@ try:
         ring_free,
         ring_used,
         ring_write_slices,
+        room_confirm_tag,
         unpack_packet,
         validate_room_code,
     )
@@ -94,6 +96,7 @@ except ImportError:
         SL_MB_OFF_BRIDGE_ACK_GEN,
         SL_MB_OFF_BRIDGE_FLAGS,
         SL_MB_OFF_BRIDGE_HEARTBEAT,
+        SL_MB_OFF_CONFIRMED_ROOM_TAG,
         SL_MB_OFF_ROM_HEARTBEAT,
         SL_MB_OFF_ROOM_CODE,
         SL_MB_OFF_RX_READ_IDX,
@@ -116,6 +119,7 @@ except ImportError:
         ring_free,
         ring_used,
         ring_write_slices,
+        room_confirm_tag,
         unpack_packet,
         validate_room_code,
     )
@@ -836,6 +840,7 @@ class SoulLinkBridge:
         self._awaiting_room_handshake = None
         self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)
+        self.backend.write_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG, 0)
         if self.room:
             self.backend.write_room_code(self.room)
         else:
@@ -950,18 +955,39 @@ class SoulLinkBridge:
                     # Preserve the fresh new-room HANDSHAKE until the relay connects.
                     break
 
-            # If bridge has an explicit --room and ROM sent empty roomCode, fill it in.
-            if self.room and header.pkt_type == SL_PKT_HANDSHAKE:
+            # If bridge has an explicit --room, guard against mismatched-room
+            # HANDSHAKEs and fill empty roomCode from --room.
+            effective_hs_room: Optional[str] = None
+            if header.pkt_type == SL_PKT_HANDSHAKE:
                 try:
                     hs = HandshakePayload.unpack(frame[SL_PKT_HEADER_SIZE:])
-                    if not hs.room_code:
-                        hs.room_code = self.room
-                        frame = pack_packet(
-                            hs,
-                            pkt_type=SL_PKT_HANDSHAKE,
-                            seq=header.seq,
-                            flags=header.flags,
-                        )
+                    if self.room:
+                        if hs.room_code and hs.room_code != self.room:
+                            logger.info(
+                                "Discarding mismatched-room HANDSHAKE ('%s' != '%s'); "
+                                "fencing TX/RX until ROM handshakes '%s'",
+                                hs.room_code,
+                                self.room,
+                                self.room,
+                            )
+                            self._awaiting_room_handshake = self.room
+                            self._rx_pending.clear()
+                            self.backend.write_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG, 0)
+                            tx_read = advance_ring_idx(
+                                tx_read, frame_len, peer_idx=tx_write, ring_size=ring_size
+                            )
+                            self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, tx_read)
+                            avail -= frame_len
+                            continue
+                        if not hs.room_code:
+                            hs.room_code = self.room
+                            frame = pack_packet(
+                                hs,
+                                pkt_type=SL_PKT_HANDSHAKE,
+                                seq=header.seq,
+                                flags=header.flags,
+                            )
+                    effective_hs_room = hs.room_code
                 except ProtocolError:
                     pass
 
@@ -997,6 +1023,12 @@ class SoulLinkBridge:
                 )
                 break
 
+            if effective_hs_room:
+                self.backend.write_u32(
+                    SL_MB_OFF_CONFIRMED_ROOM_TAG,
+                    room_confirm_tag(effective_hs_room),
+                )
+
             if fenced_room is not None and self._awaiting_room_handshake == fenced_room:
                 logger.info(
                     "ROM acknowledged room switch with HANDSHAKE for '%s'; lifting TX/RX fence",
@@ -1025,16 +1057,21 @@ class SoulLinkBridge:
             if (
                 hdr.bridge_ack_gen == hdr.session_gen
                 and self.room
-                and hdr.room_code
-                and self.room != hdr.room_code
+                and (
+                    hdr.confirmed_room_tag != room_confirm_tag(self.room)
+                    or (hdr.room_code and hdr.room_code != self.room)
+                )
             ):
                 logger.info(
-                    "Room changed on attach ('%s' -> '%s'); fencing TX/RX until ROM handshakes new room",
-                    hdr.room_code,
+                    "Room '%s' not yet confirmed by ROM (mailbox room='%s', confirmedTag=0x%08X); "
+                    "fencing TX/RX until ROM handshakes new room",
                     self.room,
+                    hdr.room_code,
+                    hdr.confirmed_room_tag,
                 )
                 self._rx_pending.clear()
                 self._awaiting_room_handshake = self.room
+                self.backend.write_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG, 0)
                 if self._writer is not None or self._relay_connected:
                     self._disconnect_relay_connection(fast_reconnect=True, suppress_status=True)
             self._last_session_gen = hdr.session_gen

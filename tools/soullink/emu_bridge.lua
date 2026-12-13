@@ -224,7 +224,7 @@ local function init_bridge_fields_in_file(f)
     file_write(f, OFF_BRIDGE_HEARTBEAT, string.rep("\0", 8))  -- bridgeHeartbeat + bridgeFlags
     file_write(f, OFF_ROOM_CODE, string.rep("\0", 16))        -- roomCode[16]
     file_write(f, OFF_TX_READ_IDX, string.rep("\0", 8))       -- txReadIdx + rxWriteIdx
-    file_write(f, OFF_BRIDGE_ACK_GEN, string.rep("\0", 4))    -- bridgeAckGen
+    file_write(f, OFF_BRIDGE_ACK_GEN, string.rep("\0", 8))    -- bridgeAckGen + confirmedRoomTag
 end
 
 -- Sincroniza exclusivamente campos de propriedade da ROM (inclui sessionGen em 0x0054;

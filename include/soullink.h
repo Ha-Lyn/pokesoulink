@@ -20,6 +20,8 @@
 #define SOULLINK_SAVE_MAGIC         0x534C5356u // "SLSV"
 #define SOULLINK_SAVE_VERSION       1u
 
+#define SL_SAVE_FLAG_PARTNER_REWIND_PENDING 0x0001u
+
 enum SoulLinkPacketType {
     SL_PKT_HANDSHAKE      = 1,
     SL_PKT_FULL_SNAPSHOT  = 2,
