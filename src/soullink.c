@@ -41,6 +41,9 @@ typedef struct SoulLinkRuntimeState {
     SoulLinkMonRecord snapshotStage[SOULLINK_MAX_TRACKED_MONS];
     SoulLinkPair      linkTxBuf[SOULLINK_MAX_TRACKED_MONS];
     SoulLinkPair      linkStage[SOULLINK_MAX_TRACKED_MONS];
+    SoulLinkPair      pendingExcess[SOULLINK_MAX_TRACKED_MONS];
+    u16               pendingExcessCount;
+    u16               partnerCapFlags;
     u32               localCatchSeq[SOULLINK_MAX_TRACKED_MONS];
     u32               partnerCatchSeq[SOULLINK_MAX_TRACKED_MONS];
     u32               nextCatchSeq;
@@ -502,6 +505,8 @@ static void SoulLink_ResetReceiveHistory(void) {
     sSoulLinkState.save.flags &= (u16)~(SL_SAVE_FLAG_PARTNER_REWIND_PENDING | SL_SAVE_FLAG_LINK_REWIND_PENDING);
     sSoulLinkState.committedSnapshotRev = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerCapFlags = 0u;
+    sSoulLinkState.pendingExcessCount = 0u;
     MI_CpuClear8(sSoulLinkState.partnerCatchSeq, sizeof(sSoulLinkState.partnerCatchSeq));
     sSoulLinkState.snapshotStageActive = FALSE;
     sSoulLinkState.snapshotStageRevision = 0u;
@@ -650,7 +655,7 @@ static BOOL SoulLink_SendHandshake(SaveData *saveData) {
     // The relay may forward this before we know who joined. Only explicit
     // ACKs after synchronization can retire the recipient's events.
     hs.partnerLastRecvSeq = 0u;
-    hs.pad = 0u;
+    hs.capFlags = SL_CAP_LINK_SYNC;
 
     if (saveData != NULL) {
         profile = Save_PlayerData_GetProfile(saveData);
@@ -1147,7 +1152,8 @@ static void SoulLink_EvaluateLinks(void) {
     if (!sSoulLinkState.partnerOnline
         || sSoulLinkState.snapshotInProgress
         || sSoulLinkState.snapshotStageActive
-        || !sSoulLinkState.partnerSnapshotCommitted) {
+        || !sSoulLinkState.partnerSnapshotCommitted
+        || (sSoulLinkState.partnerCapFlags & SL_CAP_LINK_SYNC) == 0u) {
         return;
     }
     if (!SoulLink_IsLinkLeader()) {
@@ -1341,8 +1347,27 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                             src->partnerPersonality,
                             src->partnerOtId
                         );
-                        if (localIdx >= 0 && sSoulLinkState.save.localMons[localIdx].location != SL_LOC_RELEASED) {
-                            sSoulLinkState.save.localMons[localIdx].flags |= SL_MON_FLAG_PENDING_RELEASE;
+                        if (localIdx >= 0) {
+                            if (sSoulLinkState.save.localMons[localIdx].location != SL_LOC_RELEASED) {
+                                sSoulLinkState.save.localMons[localIdx].flags |= SL_MON_FLAG_PENDING_RELEASE;
+                            }
+                        } else {
+                            u16 k;
+                            BOOL alreadyQueued = FALSE;
+                            for (k = 0u; k < sSoulLinkState.pendingExcessCount; k++) {
+                                if (sSoulLinkState.pendingExcess[k].localPersonality == src->partnerPersonality
+                                    && sSoulLinkState.pendingExcess[k].localOtId == src->partnerOtId) {
+                                    alreadyQueued = TRUE;
+                                    break;
+                                }
+                            }
+                            if (!alreadyQueued && sSoulLinkState.pendingExcessCount < SOULLINK_MAX_TRACKED_MONS) {
+                                SoulLinkPair *pe = &sSoulLinkState.pendingExcess[sSoulLinkState.pendingExcessCount++];
+                                MI_CpuClear8(pe, sizeof(SoulLinkPair));
+                                pe->localPersonality = src->partnerPersonality;
+                                pe->localOtId = src->partnerOtId;
+                                pe->state = SL_PAIR_EXCESS_RELEASE;
+                            }
                         }
                     }
                 } else if (src->state != SL_PAIR_NONE && sSoulLinkState.save.pairCount < SOULLINK_MAX_PAIRS) {
@@ -1421,6 +1446,16 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                         dst->state = SL_PAIR_DEAD;
                         if (prevPendingDeath) {
                             dst->flags |= SL_PAIR_FLAG_LOCAL_DEATH_PENDING;
+                        }
+                    } else if (linkRewindPending && localIdx >= 0) {
+                        SoulLinkMonRecord *lm = &sSoulLinkState.save.localMons[localIdx];
+                        // Cancel an unexecuted partner-linked death from the abandoned leader history,
+                        // while preserving genuine local faints (which never set SL_MON_FLAG_PENDING_DEATH).
+                        if ((lm->flags & SL_MON_FLAG_PENDING_DEATH) != 0u) {
+                            lm->flags &= (u16)~(SL_MON_FLAG_PENDING_DEATH | SL_MON_FLAG_IS_DEAD);
+                            if (lm->location == SL_LOC_FAINTED_DEAD) {
+                                lm->location = (u8)((lm->boxIdx == 0xFFu) ? SL_LOC_PARTY : SL_LOC_PC_BOX);
+                            }
                         }
                     }
                 }
@@ -1520,11 +1555,14 @@ static void SoulLink_HandleFullSnapshot(const u8 *payload, u16 payloadLen) {
                     }
                 }
 
-                // Also preserve any newer existing record caught/added mid-snapshot that wasn't in the older snapshot.
+                // Also preserve any newer existing record caught/added mid-snapshot,
+                // or any unconfirmed pending excess-release directive omitted by an evicted follower roster.
                 for (i = 0u; i < sSoulLinkState.save.partnerMonCount; i++) {
                     const SoulLinkMonRecord *existing = &sSoulLinkState.save.partnerMons[i];
+                    BOOL keepPendingRelease = ((existing->flags & SL_MON_FLAG_PENDING_RELEASE) != 0u
+                                               && existing->location != SL_LOC_RELEASED);
                     if (existing->species != SPECIES_NONE
-                        && existing->lastUpdateTick > sSoulLinkState.snapshotStageRevision
+                        && (existing->lastUpdateTick > sSoulLinkState.snapshotStageRevision || keepPendingRelease)
                         && SoulLink_FindMonIndex(
                                sSoulLinkState.snapshotStage,
                                stageCount,
@@ -1756,6 +1794,7 @@ static void SoulLink_HandleHandshake(const u8 *payload, u16 payloadLen) {
     }
 
     sSoulLinkState.save.partnerTrainerId = hs.trainerId;
+    sSoulLinkState.partnerCapFlags = hs.capFlags;
     for (i = 0u; i < PLAYER_NAME_LENGTH + 1u; i++) {
         sSoulLinkState.save.partnerTrainerName[i] = hs.trainerName[i];
     }
@@ -2483,6 +2522,36 @@ static void SoulLink_ProcessPendingActions(SaveData *saveData) {
         mutated = TRUE;
     }
 
+    // 1c. Execute pending excess releases tracked by identity (even if evicted from follower's 128-entry roster).
+    for (i = 0u; i < sSoulLinkState.pendingExcessCount; ) {
+        SoulLinkPair *pe = &sSoulLinkState.pendingExcess[i];
+        BOOL found = FALSE;
+        BOOL released = FALSE;
+        BOOL keptDead = FALSE;
+
+        found = SoulLink_DeleteLocalMonFromGame(
+            saveData,
+            pe->localPersonality,
+            pe->localOtId,
+            &released,
+            &keptDead
+        );
+        if (!found) {
+            i++;
+            continue;
+        }
+        if (released || keptDead) {
+            u16 k;
+            for (k = i; k + 1u < sSoulLinkState.pendingExcessCount; k++) {
+                sSoulLinkState.pendingExcess[k] = sSoulLinkState.pendingExcess[k + 1u];
+            }
+            sSoulLinkState.pendingExcessCount--;
+            mutated = TRUE;
+        } else {
+            i++;
+        }
+    }
+
     // 2. Continuously enforce HP=0 on any dead mon that remained in Party (e.g. sole remaining mon healed at PokeCenter).
     party = SaveArray_Party_Get(saveData);
     if (party != NULL) {
@@ -2572,6 +2641,8 @@ void SoulLink_Init(SaveData *saveData) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerCapFlags = 0u;
+    sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
     sSoulLinkState.inBattle = FALSE;
     sSoulLinkState.inPCBox = FALSE;
@@ -2634,6 +2705,8 @@ void SoulLink_OnNewGame(void) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerCapFlags = 0u;
+    sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
     sSoulLinkState.inBattle = FALSE;
     sSoulLinkState.inPCBox = FALSE;
@@ -2653,6 +2726,8 @@ void SoulLink_OnNewGame(void) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerCapFlags = 0u;
+    sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
     sSoulLinkState.inBattle = FALSE;
     sSoulLinkState.inPCBox = FALSE;
@@ -2783,6 +2858,8 @@ void SoulLink_OnSaveLoaded(SaveData *saveData) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerCapFlags = 0u;
+    sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
     sSoulLinkState.inBattle = FALSE;
     sSoulLinkState.inPCBox = FALSE;
@@ -3249,9 +3326,30 @@ void SoulLink_OnMonReleased(SaveData *saveData, BoxPokemon *boxMon) {
         return;
     }
 
+    rec.flags &= (u16)~(SL_MON_FLAG_PENDING_RELEASE | SL_MON_FLAG_PENDING_DEATH);
     rec.location = SL_LOC_RELEASED;
     rec.boxIdx = 0xFFu;
     rec.slotIdx = 0xFFu;
+
+    {
+        int pairIdx = SoulLink_FindPairByLocal(pid, otId);
+        u16 k;
+        if (pairIdx >= 0) {
+            sSoulLinkState.save.pairs[pairIdx].flags &= (u8)~SL_PAIR_FLAG_LOCAL_DEATH_PENDING;
+        }
+        for (k = 0u; k < sSoulLinkState.pendingExcessCount; ) {
+            if (sSoulLinkState.pendingExcess[k].localPersonality == pid
+                && sSoulLinkState.pendingExcess[k].localOtId == otId) {
+                u16 j;
+                for (j = k; j + 1u < sSoulLinkState.pendingExcessCount; j++) {
+                    sSoulLinkState.pendingExcess[j] = sSoulLinkState.pendingExcess[j + 1u];
+                }
+                sSoulLinkState.pendingExcessCount--;
+            } else {
+                k++;
+            }
+        }
+    }
 
     SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &rec);
     SoulLink_EmitLocalEvent(SL_EV_RELEASED, &rec);
@@ -3328,6 +3426,7 @@ void SoulLink_SetBattleActive(BOOL active) {
 void SoulLink_OnBattleEnded(SaveData *saveData) {
     sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.inBattle = FALSE;
+    sSoulLinkState.pendingBattleCatchCount = 0u;
     SoulLink_ProcessPendingActions(saveData);
 }
 

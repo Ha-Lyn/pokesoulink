@@ -4535,6 +4535,32 @@ dofile(script_path)
             after_reset = json.loads(state_b.read_text())
             self.assertEqual(after_reset["link_revision"], 0)
             self.assertEqual(after_reset["links"], [])
+
+            # R3-#8: Partner trainer change resets link watermark so new leader's rev=1 is accepted
+            bridge_b.tracker.observe(
+                "RX",
+                SoulLinkPacketHeader(pkt_type=SL_PKT_HANDSHAKE, seq=10),
+                HandshakePayload(trainer_id=0x00000064, local_revision=5, room_code="link-sync-room"),
+            )
+            bridge_b.tracker.observe("RX", SoulLinkPacketHeader(pkt_type=SL_PKT_LINK_SYNC, seq=11), pkt)
+            self.assertEqual(json.loads(state_b.read_text())["link_revision"], 3)
+            bridge_b.tracker.observe(
+                "RX",
+                SoulLinkPacketHeader(pkt_type=SL_PKT_HANDSHAKE, seq=12),
+                HandshakePayload(trainer_id=0x00000099, local_revision=1, room_code="link-sync-room"),
+            )
+            self.assertEqual(json.loads(state_b.read_text())["link_revision"], 0)
+            new_leader_pkt = LinkSyncPayload(
+                link_revision=1,
+                leader_trainer_id=0x00000099,
+                total_entries=1,
+                start_index=0,
+                count=1,
+                flags=SL_LINK_SYNC_FLAG_LAST_CHUNK,
+                entries=[pair],
+            )
+            bridge_b.tracker.observe("RX", SoulLinkPacketHeader(pkt_type=SL_PKT_LINK_SYNC, seq=13), new_leader_pkt)
+            self.assertEqual(json.loads(state_b.read_text())["link_revision"], 1)
         finally:
             await bridge_a.stop()
             await bridge_b.stop()

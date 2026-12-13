@@ -43,6 +43,7 @@ enum SoulLinkPacketType {
 #define SL_SNAPSHOT_FLAG_LAST_CHUNK    0x01u
 #define SL_LINK_SYNC_FLAG_LAST_CHUNK   0x01u
 #define SL_LINK_SYNC_FLAG_INITIAL_LINK 0x02u
+#define SL_CAP_LINK_SYNC               0x0001u
 
 typedef struct SoulLinkPacketHeader {
     /* 0x00 */ u16 magic;
@@ -124,7 +125,7 @@ typedef struct SoulLinkPayloadHandshake {
     /* 0x14 */ u32  trainerId;
     /* 0x18 */ u32  localRevision;
     /* 0x1C */ u16  partnerLastRecvSeq;
-    /* 0x1E */ u16  pad;
+    /* 0x1E */ u16  capFlags;
     /* 0x20 */ char roomCode[SOULLINK_ROOM_CODE_LEN];
 } SoulLinkPayloadHandshake; // 48 bytes
 

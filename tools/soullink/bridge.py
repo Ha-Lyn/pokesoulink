@@ -536,13 +536,15 @@ class BridgeStateTracker:
         }
         self.link_revision: int = 0
         self.links: list[dict[str, Any]] = []
+        self._link_leader_tid: int = 0
         self._link_stage: Optional[dict[str, Any]] = None
 
     def reset_link_state(self) -> None:
-        """Clear committed and staged link state on a new ROM session."""
-        had_state = bool(self.links or self.link_revision != 0 or self._link_stage is not None)
+        """Clear committed and staged link state on a new ROM session or partner change."""
+        had_state = bool(self.links or self.link_revision != 0 or self._link_stage is not None or self._link_leader_tid != 0)
         self.link_revision = 0
         self.links = []
+        self._link_leader_tid = 0
         self._link_stage = None
         if had_state and self.state_file is not None:
             self.save_json()
@@ -560,6 +562,14 @@ class BridgeStateTracker:
         elif isinstance(payload, HandshakePayload):
             if payload.room_code:
                 self.room = payload.room_code
+            prev_tid = target["trainer_id"]
+            prev_rev = target["revision"]
+            if direction == "RX" and prev_tid != 0 and payload.trainer_id != 0:
+                if payload.trainer_id != prev_tid or payload.local_revision < prev_rev:
+                    self.link_revision = 0
+                    self.links = []
+                    self._link_leader_tid = 0
+                    self._link_stage = None
             target["trainer_id"] = payload.trainer_id
             target["trainer_name"] = decode_trainer_name(payload.trainer_name)
             target["revision"] = payload.local_revision
@@ -615,11 +625,17 @@ class BridgeStateTracker:
                     self._link_stage["entries"].append(entry.to_dict())
                 self._link_stage["next_index"] += len(payload.entries)
                 if (payload.flags & SL_LINK_SYNC_FLAG_LAST_CHUNK) != 0:
+                    leader_changed = (
+                        self._link_leader_tid != 0
+                        and payload.leader_trainer_id != 0
+                        and payload.leader_trainer_id != self._link_leader_tid
+                    )
                     if (
                         self._link_stage["next_index"] == self._link_stage["total_entries"]
-                        and payload.link_revision >= self.link_revision
+                        and (leader_changed or payload.link_revision >= self.link_revision)
                     ):
                         self.link_revision = payload.link_revision
+                        self._link_leader_tid = payload.leader_trainer_id
                         self.links = self._link_stage["entries"]
                         changed = True
                     self._link_stage = None
