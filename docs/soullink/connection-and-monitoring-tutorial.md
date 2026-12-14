@@ -215,10 +215,19 @@ You can open a second terminal to watch your partner's live party refresh every 
 python3 - <<'PY'
 import json, time
 
+STATE_FILE = "/tmp/soullink_state.json"
+
 try:
     while True:
-        with open("/tmp/soullink_state.json", "r", encoding="utf-8") as f:
-            d = json.load(f)
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            # The bridge only creates the file on its first state change (e.g. relay down at startup).
+            print("\033[H\033[J", end="")
+            print(f"Waiting for the first bridge update in {STATE_FILE}...")
+            time.sleep(1)
+            continue
         p = d["partner"]
         print("\033[H\033[J", end="")
         print(f"Room: {d['room']} | Relay: {d['relay_connected']} | Partner online: {d['partner_online']} ({p['trainer_name']})")
@@ -231,6 +240,8 @@ except KeyboardInterrupt:
     pass
 PY
 ```
+
+*(The file only appears after the first state change the bridge records. If the relay is down when the bridge starts, the panel shows a waiting message and retries every second until the file exists.)*
 
 *(Note: if `--state-file` becomes temporarily unwritable, the bridge logs a warning and keeps forwarding packets without dropping the connection.)*
 
@@ -260,6 +271,27 @@ def is_newer_saveno(a, b):
     if a == 0 and b == 0xFFFFFFFF:
         return True
     return a > b
+
+CHUNK_MAGIC = struct.pack("<I", 0x20060623)
+BANK_SIZE = 0x40000
+PROFILE_ID_OFFSET = 0x74  # SysInfo + CRC (0x60) + Options (4) + trainer name (16 bytes)
+
+def main_save_trainer_id(data):
+    """Trainer ID from the newest general block of the main save, the one the ROM compares."""
+    best = None
+    for base in (0, BANK_SIZE):
+        pos = data.find(CHUNK_MAGIC, base + 8, base + BANK_SIZE)
+        while pos != -1:
+            start = pos - 8  # footer: count, size, magic, slot, crc
+            count, size = struct.unpack_from("<II", data, start)
+            slot, crc = struct.unpack_from("<HH", data, start + 12)
+            if slot == 0 and size == start + 16 - base and crc == crc16_ccitt(data[base:start]):
+                tid = struct.unpack_from("<I", data, base + PROFILE_ID_OFFSET)[0]
+                if best is None or is_newer_saveno(count, best[0]):
+                    best = (count, tid)
+                break
+            pos = data.find(CHUNK_MAGIC, pos + 4, base + BANK_SIZE)
+    return None if best is None else best[1]
 
 with open(sys.argv[1], "rb") as f:
     data = f.read()
@@ -295,10 +327,25 @@ if magic != 0x534C5356 or ver not in (1, 2) or (ver == 2 and sz != 0x2D18) or (v
 room = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
 ltid, ptid = struct.unpack_from("<II", data, off + 0x18)
 lmons, pmons = struct.unpack_from("<HH", data, off + 0x3C)
-print(f"Active mirror: #{bank} (saveno={saveno}, v{ver}) | Room: {room!r}")
+main_tid = main_save_trainer_id(data)
+if main_tid is None:
+    label = "Selected mirror (raw inspection; main save Trainer ID not found)"
+elif ltid != 0 and main_tid != 0 and ltid != main_tid:
+    label = "Selected mirror (raw inspection; the ROM will NOT load this chunk)"
+else:
+    label = "Active mirror"
+print(f"{label}: #{bank} (saveno={saveno}, v{ver}) | Room: {room!r}")
 print(f"Local TID: 0x{ltid:08X} ({lmons} mons) | Partner TID: 0x{ptid:08X} ({pmons} mons)")
+if main_tid is None:
+    print("Could not read the main save Trainer ID; cannot confirm whether the ROM accepts this chunk.")
+elif label == "Active mirror":
+    print(f"Main save Trainer ID: 0x{main_tid:08X} (the ROM accepts this mirror).")
+else:
+    sys.exit(f"Main save Trainer ID (0x{main_tid:08X}) differs from the mirror's Local TID (0x{ltid:08X}); the ROM rejects this chunk and starts an empty SoulLink state.")
 PY
 ```
+
+The ROM only loads the chunk when the `Local TID` stored in it is zero or matches the main save's Trainer ID. The script reads that Trainer ID from the newest general block of the save and only prints **Active mirror** when both match; if they differ, the output becomes a raw chunk inspection and the script exits with an error, because the ROM will ignore that data.
 
 ---
 
