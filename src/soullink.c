@@ -374,9 +374,12 @@ static BOOL SoulLink_RecordFromPartyMon(
         if ((existing->flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) {
             flags |= SL_MON_FLAG_PENDING_RELEASE;
         }
+        if ((existing->flags & SL_MON_FLAG_LOCAL_FAINT) != 0u) {
+            flags |= SL_MON_FLAG_LOCAL_FAINT;
+        }
     }
     if (!isEgg && hp == 0u && maxHp > 0u) {
-        flags |= SL_MON_FLAG_IS_DEAD;
+        flags |= (u16)(SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_LOCAL_FAINT);
     }
 
     out->personality = personality;
@@ -472,6 +475,9 @@ static BOOL SoulLink_RecordFromBoxMon(
         }
         if ((existing->flags & SL_MON_FLAG_PENDING_RELEASE) != 0u) {
             flags |= SL_MON_FLAG_PENDING_RELEASE;
+        }
+        if ((existing->flags & SL_MON_FLAG_LOCAL_FAINT) != 0u) {
+            flags |= SL_MON_FLAG_LOCAL_FAINT;
         }
     }
 
@@ -1320,6 +1326,9 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
 
     if ((sh.flags & SL_LINK_SYNC_FLAG_LAST_CHUNK) != 0u) {
         BOOL linkRewindPending = (sSoulLinkState.save.flags & SL_SAVE_FLAG_LINK_REWIND_PENDING) != 0u;
+        // Until the leader's replacement roster commits, partnerMons still describes the
+        // abandoned history, so only the pair state sent by the leader says whether its mon died.
+        BOOL partnerRosterStale = (sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) != 0u;
         if (sSoulLinkState.linkStageNextIdx == sSoulLinkState.linkStageTotal
             && (linkRewindPending || sh.linkRevision >= sSoulLinkState.save.linkRevision)) {
             SoulLinkPair prevPairs[SOULLINK_MAX_PAIRS];
@@ -1331,6 +1340,27 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                 MI_CpuCopy8(sSoulLinkState.save.pairs, prevPairs, (u32)prevPairCount * sizeof(SoulLinkPair));
             } else {
                 prevPairCount = 0u;
+            }
+
+            if (linkRewindPending) {
+                u16 m;
+                // The leader rewound, so every unexecuted partner-linked death came from the
+                // abandoned link history. Cancel them all here; the replacement pairs below mark
+                // again the ones the new history still calls for. A real local faint
+                // (SL_MON_FLAG_LOCAL_FAINT) happened in this game and is kept.
+                for (m = 0u; m < sSoulLinkState.save.localMonCount; m++) {
+                    SoulLinkMonRecord *lm = &sSoulLinkState.save.localMons[m];
+                    if ((lm->flags & SL_MON_FLAG_PENDING_DEATH) == 0u) {
+                        continue;
+                    }
+                    lm->flags &= (u16)~SL_MON_FLAG_PENDING_DEATH;
+                    if ((lm->flags & SL_MON_FLAG_LOCAL_FAINT) == 0u) {
+                        lm->flags &= (u16)~SL_MON_FLAG_IS_DEAD;
+                        if (lm->location == SL_LOC_FAINTED_DEAD) {
+                            lm->location = (u8)((lm->boxIdx == 0xFFu) ? SL_LOC_PARTY : SL_LOC_PC_BOX);
+                        }
+                    }
+                }
             }
 
             MI_CpuClear8(sSoulLinkState.save.pairs, sizeof(sSoulLinkState.save.pairs));
@@ -1416,7 +1446,7 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                         dst->partnerPersonality,
                         dst->partnerOtId
                     );
-                    if (partnerIdx >= 0) {
+                    if (partnerIdx >= 0 && !partnerRosterStale) {
                         const SoulLinkMonRecord *pm = &sSoulLinkState.save.partnerMons[partnerIdx];
                         if ((pm->flags & SL_MON_FLAG_IS_DEAD) != 0u || pm->location == SL_LOC_FAINTED_DEAD) {
                             partnerDead = TRUE;
@@ -1429,7 +1459,9 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                         dst->localPersonality,
                         dst->localOtId
                     );
-                    if (!linkRewindPending && localIdx >= 0) {
+                    // After a rewind, abandoned linked deaths were canceled above, so a death still
+                    // recorded here really happened in this game (a faint or an executed release).
+                    if (localIdx >= 0) {
                         const SoulLinkMonRecord *lm = &sSoulLinkState.save.localMons[localIdx];
                         if ((lm->flags & SL_MON_FLAG_IS_DEAD) != 0u || lm->location == SL_LOC_FAINTED_DEAD) {
                             localDead = TRUE;
@@ -1446,16 +1478,6 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                         dst->state = SL_PAIR_DEAD;
                         if (prevPendingDeath) {
                             dst->flags |= SL_PAIR_FLAG_LOCAL_DEATH_PENDING;
-                        }
-                    } else if (linkRewindPending && localIdx >= 0) {
-                        SoulLinkMonRecord *lm = &sSoulLinkState.save.localMons[localIdx];
-                        // Cancel an unexecuted partner-linked death from the abandoned leader history,
-                        // while preserving genuine local faints (which never set SL_MON_FLAG_PENDING_DEATH).
-                        if ((lm->flags & SL_MON_FLAG_PENDING_DEATH) != 0u) {
-                            lm->flags &= (u16)~(SL_MON_FLAG_PENDING_DEATH | SL_MON_FLAG_IS_DEAD);
-                            if (lm->location == SL_LOC_FAINTED_DEAD) {
-                                lm->location = (u8)((lm->boxIdx == 0xFFu) ? SL_LOC_PARTY : SL_LOC_PC_BOX);
-                            }
                         }
                     }
                 }
@@ -3273,7 +3295,7 @@ void SoulLink_OnBattleMonFainted(SaveData *saveData, Pokemon *battleMon) {
 
     rec.hp = 0u;
     rec.location = SL_LOC_FAINTED_DEAD;
-    rec.flags |= SL_MON_FLAG_IS_DEAD;
+    rec.flags |= (u16)(SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_LOCAL_FAINT);
     rec.boxIdx = 0xFFu;
     rec.slotIdx = (u8)partySlot;
 

@@ -80,6 +80,10 @@ enum SoulLinkMonEventType {
 #define SL_MON_FLAG_IS_DEAD         0x0200u
 #define SL_MON_FLAG_PENDING_DEATH   0x0400u
 #define SL_MON_FLAG_PENDING_RELEASE 0x0800u
+// Set only when the mon's HP reached 0 in this game (a real faint). A death
+// copied from the partner's linked mon never sets it, so a leader rewind can
+// cancel an abandoned linked death without erasing a real local faint.
+#define SL_MON_FLAG_LOCAL_FAINT     0x1000u
 
 enum SoulLinkPairState {
     SL_PAIR_NONE           = 0,
