@@ -1494,6 +1494,180 @@ int main(void) {
 """
         _compile_and_run(code, "faint_actions")
 
+    def test_leader_rewind_keeps_local_battle_faint_and_cancels_abandoned_linked_death(self) -> None:
+        """Issue #7: a leader rewind cancels the abandoned linked death but keeps a real local faint."""
+        source = (ROOT / "src/soullink.c").read_text()
+        code = self._linking_and_actions_harness()
+        for name in ("ResetReceiveHistory", "HandleHandshake"):
+            code += _extract_static_fn(source, name)
+        code += _extract_public_fn(source, "void SoulLink_OnBattleMonFainted(SaveData *saveData, Pokemon *battleMon) {")
+        code += r"""
+#define X_PID 0x201u
+#define Y_PID 0x101u
+#define LOCAL_TID 200u   /* Follower */
+#define LEADER_TID 100u
+static SoulLinkMonRecord make_mon(u32 pid, u32 ot, u16 species, u8 loc) {
+    SoulLinkMonRecord r = {0};
+    r.personality = pid; r.otId = ot; r.species = species;
+    r.hp = 30; r.maxHp = 30; r.level = 10; r.location = loc; r.boxIdx = 0xFFu;
+    return r;
+}
+static void send_link_sync(u16 linkRevision, u8 pairState) {
+    u8 buf[sizeof(SoulLinkPayloadLinkSyncHeader) + sizeof(SoulLinkPair)];
+    SoulLinkPayloadLinkSyncHeader hdr = {0};
+    /* Leader perspective: local = leader's Y, partner = follower's X. */
+    SoulLinkPair p = { Y_PID, LEADER_TID, X_PID, LOCAL_TID, 1u, pairState, 0u };
+    hdr.linkRevision = linkRevision;
+    hdr.leaderTrainerId = LEADER_TID;
+    hdr.totalEntries = 1u;
+    hdr.startIndex = 0u;
+    hdr.count = 1u;
+    hdr.flags = SL_LINK_SYNC_FLAG_LAST_CHUNK;
+    memcpy(buf, &hdr, sizeof(hdr));
+    memcpy(buf + sizeof(hdr), &p, sizeof(p));
+    SoulLink_HandleLinkSync(buf, sizeof(buf));
+}
+/* Follower with X linked to the leader's Y, X and a spare mon in the party, then Y faints mid-battle. */
+static void setup_pending_linked_death(SaveData *save) {
+    SoulLinkPayloadMonEvent ev = {0};
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    memset(save, 0, sizeof(*save));
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = sSoulLinkState.saveLoaded = sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.gameplayActive = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC;
+    sSoulLinkState.save.localTrainerId = LOCAL_TID;
+    sSoulLinkState.save.partnerTrainerId = LEADER_TID;
+    sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
+    sSoulLinkState.save.linkRevision = 5u;
+    sSoulLinkState.save.partnerRevision = 10u;
+
+    sSoulLinkState.save.localMons[0] = make_mon(X_PID, LOCAL_TID, 158u, SL_LOC_PARTY);
+    sSoulLinkState.save.localMons[0].slotIdx = 0u;
+    sSoulLinkState.save.localMons[1] = make_mon(0x202u, LOCAL_TID, 16u, SL_LOC_PARTY);
+    sSoulLinkState.save.localMons[1].slotIdx = 1u;
+    sSoulLinkState.save.localMonCount = 2u;
+    sSoulLinkState.save.partnerMons[0] = make_mon(Y_PID, LEADER_TID, 155u, SL_LOC_PARTY);
+    sSoulLinkState.save.partnerMonCount = 1u;
+    sSoulLinkState.save.pairs[0] = (SoulLinkPair){ X_PID, LOCAL_TID, Y_PID, LEADER_TID, 1u, SL_PAIR_ACTIVE, 0u };
+    sSoulLinkState.save.pairCount = 1u;
+    sSoulLinkState.save.nextLinkId = 2u;
+
+    save->party.mons[0] = (Pokemon){ .box = { X_PID, LOCAL_TID, 158u, 10, 0 }, .hp = 30, .maxHp = 30 };
+    save->party.mons[1] = (Pokemon){ .box = { 0x202u, LOCAL_TID, 16u, 10, 0 }, .hp = 30, .maxHp = 30 };
+    save->party.count = 2;
+
+    /* 1. The leader's Y faints while the follower is in battle: X's linked death is deferred. */
+    SoulLink_SetBattleActive(TRUE);
+    ev.eventSeq = 1u; ev.eventType = SL_EV_FAINTED; ev.revision = 11u;
+    ev.mon = make_mon(Y_PID, LEADER_TID, 155u, SL_LOC_FAINTED_DEAD);
+    ev.mon.hp = 0u; ev.mon.flags = SL_MON_FLAG_IS_DEAD;
+    SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+    assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) != 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & (SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_PENDING_DEATH))
+           == (SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_PENDING_DEATH));
+    /* A death copied from the partner is never recorded as a local faint. */
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_LOCAL_FAINT) == 0u);
+    SoulLink_ProcessPendingActions(save);
+    assert(save->party.count == 2);
+}
+/* 3. The leader restored a save where Y is alive: rewind handshake, then a reconnect on the same history. */
+static void leader_rewinds(void) {
+    SoulLinkPayloadHandshake hs = {0};
+    hs.protoVersion = SOULLINK_PROTO_VERSION;
+    hs.trainerId = LEADER_TID;
+    hs.localRevision = 8u; /* below partnerRevision 11 */
+    SoulLink_HandleHandshake((const u8 *)&hs, sizeof(hs));
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_LINK_REWIND_PENDING) != 0u);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_PARTNER_REWIND_PENDING) != 0u);
+
+    /* Reconnecting before the replacement commits keeps the rewind indication. */
+    hs.localRevision = 11u;
+    SoulLink_HandleHandshake((const u8 *)&hs, sizeof(hs));
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_LINK_REWIND_PENDING) != 0u);
+
+    /* An incomplete replacement pair stream does not commit and does not cancel anything yet. */
+    {
+        u8 buf[sizeof(SoulLinkPayloadLinkSyncHeader) + sizeof(SoulLinkPair)];
+        SoulLinkPayloadLinkSyncHeader hdr = {0};
+        SoulLinkPair p = { Y_PID, LEADER_TID, X_PID, LOCAL_TID, 1u, SL_PAIR_ACTIVE, 0u };
+        hdr.linkRevision = 1u; hdr.leaderTrainerId = LEADER_TID;
+        hdr.totalEntries = 2u; hdr.startIndex = 0u; hdr.count = 1u; hdr.flags = 0u;
+        memcpy(buf, &hdr, sizeof(hdr));
+        memcpy(buf + sizeof(hdr), &p, sizeof(p));
+        SoulLink_HandleLinkSync(buf, sizeof(buf));
+        assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_LINK_REWIND_PENDING) != 0u);
+        assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) != 0u);
+    }
+}
+int main(void) {
+    SaveData save;
+
+    /* A) X really faints in battle after its linked death was marked pending. */
+    setup_pending_linked_death(&save);
+    save.party.mons[0].hp = 0u;
+    SoulLink_OnBattleMonFainted(&save, &save.party.mons[0]);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_LOCAL_FAINT) != 0u);
+    leader_rewinds();
+    /* partnerMons still shows Y dead (old roster not replaced yet); the active replacement pair commits. */
+    send_link_sync(1u, SL_PAIR_ACTIVE);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_LINK_REWIND_PENDING) == 0u);
+    assert(sSoulLinkState.save.linkRevision == 1u);
+    assert(sSoulLinkState.save.pairCount == 1u);
+    /* The local faint and the dead pair survive; the abandoned linked death does not. */
+    assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) == 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_IS_DEAD) != 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_LOCAL_FAINT) != 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) == 0u);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_FAINTED_DEAD);
+    /* Battle ends: X stays in the party as fainted, it is not released. */
+    SoulLink_OnBattleEnded(&save);
+    assert(save.party.count == 2);
+    assert(save.party.mons[0].box.personality == X_PID);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_FAINTED_DEAD);
+
+    /* B) No real faint: the abandoned linked death is canceled and X is not released. */
+    setup_pending_linked_death(&save);
+    leader_rewinds();
+    send_link_sync(1u, SL_PAIR_ACTIVE);
+    assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_LINK_REWIND_PENDING) == 0u);
+    assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_ACTIVE);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) == 0u);
+    assert((sSoulLinkState.save.localMons[0].flags
+            & (SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_PENDING_DEATH | SL_MON_FLAG_LOCAL_FAINT)) == 0u);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_PARTY);
+    SoulLink_OnBattleEnded(&save);
+    assert(save.party.count == 2);
+    assert(save.party.mons[0].box.personality == X_PID && save.party.mons[0].hp == 30u);
+
+    /* B2) After a rewind, if Y also died in the new history, X's linked death is marked again. */
+    setup_pending_linked_death(&save);
+    leader_rewinds();
+    send_link_sync(1u, SL_PAIR_DEAD);
+    assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) != 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) != 0u);
+
+    /* C) Same-history reconnect (no rewind): the pending linked death is kept. */
+    setup_pending_linked_death(&save);
+    send_link_sync(5u, SL_PAIR_ACTIVE); /* leader's view may lag; partner roster still shows Y dead */
+    assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) != 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) != 0u);
+    send_link_sync(6u, SL_PAIR_DEAD);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) != 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) != 0u);
+    SoulLink_OnBattleEnded(&save);
+    assert(save.party.count == 1);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_RELEASED);
+    return 0;
+}
+"""
+        _compile_and_run(code, "issue7_rewind_faint")
+
     def test_save_v1_to_v2_migration(self) -> None:
         code = self._linking_and_actions_harness() + r"""
 int main(void) {
