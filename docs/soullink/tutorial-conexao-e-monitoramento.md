@@ -215,10 +215,19 @@ Você pode abrir um segundo terminal para acompanhar a party do parceiro atualiz
 python3 - <<'PY'
 import json, time
 
+STATE_FILE = "/tmp/soullink_state.json"
+
 try:
     while True:
-        with open("/tmp/soullink_state.json", "r", encoding="utf-8") as f:
-            d = json.load(f)
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+        except (FileNotFoundError, json.JSONDecodeError):
+            # O bridge so cria o arquivo na primeira mudanca de estado (ex.: relay indisponivel no inicio).
+            print("\033[H\033[J", end="")
+            print(f"Aguardando a primeira atualizacao do bridge em {STATE_FILE}...")
+            time.sleep(1)
+            continue
         p = d["partner"]
         print("\033[H\033[J", end="")
         print(f"Sala: {d['room']} | Relay: {d['relay_connected']} | Parceiro online: {d['partner_online']} ({p['trainer_name']})")
@@ -231,6 +240,8 @@ except KeyboardInterrupt:
     pass
 PY
 ```
+
+*(O arquivo só aparece depois da primeira mudança de estado que o bridge registra. Se o relay estiver fora do ar quando o bridge sobe, o painel mostra uma mensagem de espera e tenta de novo a cada segundo até o arquivo existir.)*
 
 *(Nota: se o caminho do `--state-file` ficar temporariamente indisponível, o bridge apenas registra um aviso e continua encaminhando os pacotes normalmente.)*
 
@@ -260,6 +271,27 @@ def is_newer_saveno(a, b):
     if a == 0 and b == 0xFFFFFFFF:
         return True
     return a > b
+
+CHUNK_MAGIC = struct.pack("<I", 0x20060623)
+BANK_SIZE = 0x40000
+PROFILE_ID_OFFSET = 0x74  # SysInfo + CRC (0x60) + Options (4) + nome do treinador (16 bytes)
+
+def main_save_trainer_id(data):
+    """Trainer ID do bloco geral mais recente do save principal, o mesmo que a ROM compara."""
+    best = None
+    for base in (0, BANK_SIZE):
+        pos = data.find(CHUNK_MAGIC, base + 8, base + BANK_SIZE)
+        while pos != -1:
+            start = pos - 8  # rodape: count, size, magic, slot, crc
+            count, size = struct.unpack_from("<II", data, start)
+            slot, crc = struct.unpack_from("<HH", data, start + 12)
+            if slot == 0 and size == start + 16 - base and crc == crc16_ccitt(data[base:start]):
+                tid = struct.unpack_from("<I", data, base + PROFILE_ID_OFFSET)[0]
+                if best is None or is_newer_saveno(count, best[0]):
+                    best = (count, tid)
+                break
+            pos = data.find(CHUNK_MAGIC, pos + 4, base + BANK_SIZE)
+    return None if best is None else best[1]
 
 with open(sys.argv[1], "rb") as f:
     data = f.read()
@@ -295,10 +327,25 @@ if magic != 0x534C5356 or ver not in (1, 2) or (ver == 2 and sz != 0x2D18) or (v
 room = data[off + 8 : off + 24].split(b"\x00", 1)[0].decode("ascii", "replace")
 ltid, ptid = struct.unpack_from("<II", data, off + 0x18)
 lmons, pmons = struct.unpack_from("<HH", data, off + 0x3C)
-print(f"Espelho ativo: #{bank} (saveno={saveno}, v{ver}) | Sala: {room!r}")
+main_tid = main_save_trainer_id(data)
+if main_tid is None:
+    label = "Espelho selecionado (inspecao bruta; Trainer ID do save principal nao encontrado)"
+elif ltid != 0 and main_tid != 0 and ltid != main_tid:
+    label = "Espelho selecionado (inspecao bruta; a ROM NAO carrega este chunk)"
+else:
+    label = "Espelho ativo"
+print(f"{label}: #{bank} (saveno={saveno}, v{ver}) | Sala: {room!r}")
 print(f"Local TID: 0x{ltid:08X} ({lmons} mons) | Partner TID: 0x{ptid:08X} ({pmons} mons)")
+if main_tid is None:
+    print("Nao foi possivel ler o Trainer ID do save principal; nao da para confirmar se a ROM aceita este chunk.")
+elif label == "Espelho ativo":
+    print(f"Trainer ID do save principal: 0x{main_tid:08X} (a ROM aceita este espelho).")
+else:
+    sys.exit(f"Trainer ID do save principal (0x{main_tid:08X}) difere do Local TID do espelho (0x{ltid:08X}); a ROM rejeita este chunk e comeca um estado SoulLink vazio.")
 PY
 ```
+
+A ROM só carrega o chunk quando o `Local TID` gravado nele é zero ou igual ao Trainer ID do save principal. O script lê esse Trainer ID do bloco geral mais recente do save e só mostra **Espelho ativo** quando os dois conferem; se forem diferentes, a saída vira inspeção bruta do chunk e o script termina com erro, porque a ROM vai ignorar esses dados.
 
 ---
 
