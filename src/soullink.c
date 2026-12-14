@@ -379,7 +379,14 @@ static BOOL SoulLink_RecordFromPartyMon(
         }
     }
     if (!isEgg && hp == 0u && maxHp > 0u) {
-        flags |= (u16)(SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_LOCAL_FAINT);
+        flags |= SL_MON_FLAG_IS_DEAD;
+        // A linked death that already ran (no PENDING_DEATH left) may force HP to 0 when the
+        // mon cannot be released; that is not a local faint.
+        if (existing == NULL
+            || (existing->flags & (SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_PENDING_DEATH)) != SL_MON_FLAG_IS_DEAD
+            || (existing->flags & SL_MON_FLAG_LOCAL_FAINT) != 0u) {
+            flags |= SL_MON_FLAG_LOCAL_FAINT;
+        }
     }
 
     out->personality = personality;
@@ -1332,6 +1339,8 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
         if (sSoulLinkState.linkStageNextIdx == sSoulLinkState.linkStageTotal
             && (linkRewindPending || sh.linkRevision >= sSoulLinkState.save.linkRevision)) {
             SoulLinkPair prevPairs[SOULLINK_MAX_PAIRS];
+            // Local roster entries whose unexecuted linked death was canceled by the rewind below.
+            u32 rewindCanceledDeath[(SOULLINK_MAX_TRACKED_MONS + 31u) / 32u];
             u16 prevPairCount = sSoulLinkState.save.pairCount;
             if (prevPairCount > SOULLINK_MAX_PAIRS) {
                 prevPairCount = SOULLINK_MAX_PAIRS;
@@ -1342,6 +1351,7 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                 prevPairCount = 0u;
             }
 
+            MI_CpuClear8(rewindCanceledDeath, sizeof(rewindCanceledDeath));
             if (linkRewindPending) {
                 u16 m;
                 // The leader rewound, so every unexecuted partner-linked death came from the
@@ -1354,6 +1364,7 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                         continue;
                     }
                     lm->flags &= (u16)~SL_MON_FLAG_PENDING_DEATH;
+                    rewindCanceledDeath[m / 32u] |= (u32)1u << (m % 32u);
                     if ((lm->flags & SL_MON_FLAG_LOCAL_FAINT) == 0u) {
                         lm->flags &= (u16)~SL_MON_FLAG_IS_DEAD;
                         if (lm->location == SL_LOC_FAINTED_DEAD) {
@@ -1408,6 +1419,7 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                     BOOL partnerDead = FALSE;
                     BOOL localDead = FALSE;
                     BOOL prevPendingDeath = FALSE;
+                    BOOL linkedDeathUnexecuted = FALSE;
 
                     // Swap leader perspective (local/partner) into follower perspective.
                     dst->localPersonality = src->partnerPersonality;
@@ -1466,11 +1478,17 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
                         if ((lm->flags & SL_MON_FLAG_IS_DEAD) != 0u || lm->location == SL_LOC_FAINTED_DEAD) {
                             localDead = TRUE;
                         }
+                        // The linked death had not run yet when the rewind canceled it. If the
+                        // replacement pair is dead too, it runs again even after a real local faint,
+                        // as it would have in the same history.
+                        if ((rewindCanceledDeath[(u32)localIdx / 32u] & ((u32)1u << ((u32)localIdx % 32u))) != 0u) {
+                            linkedDeathUnexecuted = TRUE;
+                        }
                     }
 
                     if (dst->state == SL_PAIR_DEAD || partnerDead) {
                         dst->state = SL_PAIR_DEAD;
-                        if (!localDead || prevPendingDeath) {
+                        if (!localDead || prevPendingDeath || linkedDeathUnexecuted) {
                             dst->flags |= SL_PAIR_FLAG_LOCAL_DEATH_PENDING;
                             SoulLink_MarkLocalMonPendingDeath(dst->localPersonality, dst->localOtId);
                         }

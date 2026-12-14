@@ -1651,6 +1651,45 @@ int main(void) {
     assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) != 0u);
     assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) != 0u);
 
+    /* A2) Real faint, and Y also died in the new history: the linked death had not run yet, so it is
+     * marked again and runs after the battle, as it would have without the rewind. */
+    setup_pending_linked_death(&save);
+    save.party.mons[0].hp = 0u;
+    SoulLink_OnBattleMonFainted(&save, &save.party.mons[0]);
+    leader_rewinds();
+    send_link_sync(1u, SL_PAIR_DEAD);
+    assert(sSoulLinkState.save.pairs[0].state == SL_PAIR_DEAD);
+    assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) != 0u);
+    assert((sSoulLinkState.save.localMons[0].flags
+            & (SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_PENDING_DEATH | SL_MON_FLAG_LOCAL_FAINT))
+           == (SL_MON_FLAG_IS_DEAD | SL_MON_FLAG_PENDING_DEATH | SL_MON_FLAG_LOCAL_FAINT));
+    SoulLink_OnBattleEnded(&save);
+    assert(save.party.count == 1);
+    assert(sSoulLinkState.save.localMons[0].location == SL_LOC_RELEASED);
+
+    /* A3) A linked death that already ran is not canceled or repeated by a rewind. */
+    {
+        u16 flagsBefore = sSoulLinkState.save.localMons[0].flags;
+        sSoulLinkState.save.flags |= SL_SAVE_FLAG_LINK_REWIND_PENDING;
+        send_link_sync(2u, SL_PAIR_DEAD);
+        assert(sSoulLinkState.save.localMons[0].flags == flagsBefore);
+        assert((sSoulLinkState.save.pairs[0].flags & SL_PAIR_FLAG_LOCAL_DEATH_PENDING) == 0u);
+    }
+
+    /* D) A linked death that forces the only party mon to 0 HP is not recorded as a local faint. */
+    setup_pending_linked_death(&save);
+    save.party.mons[1] = save.party.mons[2];
+    save.party.count = 1;
+    SoulLink_OnBattleEnded(&save);
+    assert(save.party.count == 1 && save.party.mons[0].hp == 0u);
+    assert((sSoulLinkState.save.localMons[0].flags & SL_MON_FLAG_PENDING_DEATH) == 0u);
+    {
+        SoulLinkMonRecord rec;
+        assert(SoulLink_RecordFromPartyMon(&save.party.mons[0], 0u, &sSoulLinkState.save.localMons[0], TRUE, &rec));
+        assert((rec.flags & SL_MON_FLAG_IS_DEAD) != 0u);
+        assert((rec.flags & SL_MON_FLAG_LOCAL_FAINT) == 0u);
+    }
+
     /* C) Same-history reconnect (no rewind): the pending linked death is kept. */
     setup_pending_linked_death(&save);
     send_link_sync(5u, SL_PAIR_ACTIVE); /* leader's view may lag; partner roster still shows Y dead */
