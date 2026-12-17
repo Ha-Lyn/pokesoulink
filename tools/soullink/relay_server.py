@@ -65,10 +65,30 @@ logger = logging.getLogger("soullink.relay")
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 43383
+MIN_MAX_ROOM_SIZE = 2
 DEFAULT_MAX_ROOM_SIZE = 2
 DEFAULT_SEND_QUEUE_SIZE = 256
 DEFAULT_WRITE_TIMEOUT = 10.0
 DEFAULT_CLOSE_TIMEOUT = 1.0
+
+
+def validate_max_room_size(max_room_size: int) -> int:
+    """Validate that `max_room_size` is an integer >= `MIN_MAX_ROOM_SIZE`."""
+    if isinstance(max_room_size, bool):
+        raise ValueError(
+            f"max_room_size must be an integer >= {MIN_MAX_ROOM_SIZE}, got {max_room_size!r}"
+        )
+    try:
+        parsed = int(max_room_size)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"max_room_size must be an integer >= {MIN_MAX_ROOM_SIZE}, got {max_room_size!r}"
+        ) from exc
+    if parsed < MIN_MAX_ROOM_SIZE:
+        raise ValueError(
+            f"max_room_size must be at least {MIN_MAX_ROOM_SIZE}, got {parsed}"
+        )
+    return parsed
 
 FORWARDABLE_PACKET_TYPES = frozenset(
     {
@@ -209,7 +229,7 @@ class SoulLinkRelayServer:
     ) -> None:
         self.host = host
         self.port = port
-        self.max_room_size = max(2, int(max_room_size))
+        self.max_room_size = validate_max_room_size(max_room_size)
         self.write_timeout = write_timeout
         self.close_timeout = close_timeout
         self.send_queue_size = max(1, int(send_queue_size))
@@ -577,7 +597,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "--max-room-size",
         type=int,
         default=DEFAULT_MAX_ROOM_SIZE,
-        help=f"Maximum peers per room (default: {DEFAULT_MAX_ROOM_SIZE})",
+        help=f"Maximum peers per room (minimum: {MIN_MAX_ROOM_SIZE}, default: {DEFAULT_MAX_ROOM_SIZE})",
     )
     parser.add_argument(
         "-v",
@@ -585,7 +605,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Enable debug logging",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    try:
+        args.max_room_size = validate_max_room_size(args.max_room_size)
+    except ValueError as exc:
+        parser.error(f"Invalid --max-room-size: {exc}")
+    return args
 
 
 async def _run_cli(args: argparse.Namespace) -> None:
