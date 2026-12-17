@@ -139,7 +139,12 @@ try:
         unpack_packet,
         validate_room_code,
     )
-    from .relay_server import SoulLinkRelayServer, read_framed_packet
+    from .relay_server import (
+        SoulLinkRelayServer,
+        parse_args as parse_relay_args,
+        read_framed_packet,
+        validate_max_room_size,
+    )
 except ImportError:
     from bridge import MmapFileBackend, ProcMemBackend, SoulLinkBridge, parse_args as parse_bridge_args  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
@@ -255,7 +260,12 @@ except ImportError:
         unpack_packet,
         validate_room_code,
     )
-    from relay_server import SoulLinkRelayServer, read_framed_packet  # type: ignore[no-redef]
+    from relay_server import (  # type: ignore[no-redef]
+        SoulLinkRelayServer,
+        parse_args as parse_relay_args,
+        read_framed_packet,
+        validate_max_room_size,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1181,6 +1191,27 @@ class TestProtocolAndMailbox(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 2)
         parsed_ok = parse_bridge_args(["--room", room15])
         self.assertEqual(parsed_ok.room, room15)
+
+    def test_relay_max_room_size_validation(self) -> None:
+        """Issue #22: relay_server rejects max_room_size < 2 instead of silently clamping to 2."""
+        for invalid in (1, 0, -1, -10):
+            with self.assertRaises(ValueError):
+                validate_max_room_size(invalid)
+            with self.assertRaises(ValueError):
+                SoulLinkRelayServer(host="127.0.0.1", port=0, max_room_size=invalid)
+            with self.assertRaises(SystemExit) as ctx:
+                parse_relay_args(["--max-room-size", str(invalid)])
+            self.assertEqual(ctx.exception.code, 2)
+
+        with self.assertRaises(ValueError):
+            validate_max_room_size(True)  # type: ignore[arg-type]
+
+        for valid in (2, 3, 4):
+            self.assertEqual(validate_max_room_size(valid), valid)
+            server = SoulLinkRelayServer(host="127.0.0.1", port=0, max_room_size=valid)
+            self.assertEqual(server.max_room_size, valid)
+            parsed = parse_relay_args(["--max-room-size", str(valid)])
+            self.assertEqual(parsed.max_room_size, valid)
 
     def test_ring_buffer_wraparound_helpers(self) -> None:
         buf = bytearray(4096)
