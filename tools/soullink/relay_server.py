@@ -23,6 +23,7 @@ import sys
 from typing import Optional
 
 try:
+    from .config import ConfigError, load_config
     from .protocol import (
         HandshakePayload,
         PacketType,
@@ -42,6 +43,7 @@ try:
         pack_packet,
     )
 except ImportError:
+    from config import ConfigError, load_config  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
         HandshakePayload,
         PacketType,
@@ -583,29 +585,59 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         description="PokeSoulLink lightweight room-based TCP Mini Relay server"
     )
     parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to TOML configuration file (default: auto-detect soullink.toml)",
+    )
+    parser.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore any local soullink.toml or SOULLINK_CONFIG file",
+    )
+    parser.add_argument(
         "--host",
-        default=DEFAULT_HOST,
+        default=None,
         help=f"Bind address (default: {DEFAULT_HOST})",
     )
     parser.add_argument(
         "--port",
         type=int,
-        default=DEFAULT_PORT,
+        default=None,
         help=f"Bind TCP port (default: {DEFAULT_PORT})",
     )
     parser.add_argument(
         "--max-room-size",
         type=int,
-        default=DEFAULT_MAX_ROOM_SIZE,
+        default=None,
         help=f"Maximum peers per room (minimum: {MIN_MAX_ROOM_SIZE}, default: {DEFAULT_MAX_ROOM_SIZE})",
     )
     parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
+        default=None,
         help="Enable debug logging",
     )
     args = parser.parse_args(argv)
+    if args.config is not None and args.no_config:
+        parser.error("Cannot combine --config with --no-config")
+    try:
+        loaded = load_config(args.config, no_config=args.no_config)
+    except ConfigError as exc:
+        parser.error(f"Invalid config: {exc}")
+
+    relay_cfg = loaded.relay
+    args.config = str(loaded.source_path) if loaded.source_path is not None else None
+    args.host = args.host if args.host is not None else relay_cfg.host
+    args.port = args.port if args.port is not None else relay_cfg.port
+    args.max_room_size = (
+        args.max_room_size if args.max_room_size is not None else relay_cfg.max_room_size
+    )
+    args.verbose = args.verbose if args.verbose is not None else relay_cfg.verbose
+    args.write_timeout = relay_cfg.write_timeout
+    args.close_timeout = relay_cfg.close_timeout
+    args.send_queue_size = relay_cfg.send_queue_size
+
     try:
         args.max_room_size = validate_max_room_size(args.max_room_size)
     except ValueError as exc:
@@ -614,10 +646,15 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 async def _run_cli(args: argparse.Namespace) -> None:
+    if args.config:
+        logger.info("Loaded configuration from %s", args.config)
     server = SoulLinkRelayServer(
         host=args.host,
         port=args.port,
         max_room_size=args.max_room_size,
+        write_timeout=args.write_timeout,
+        close_timeout=args.close_timeout,
+        send_queue_size=args.send_queue_size,
     )
     await server.start()
 

@@ -1,0 +1,230 @@
+#!/usr/bin/env python3
+"""Unit tests for unified TOML configuration (`soullink.toml`) in PokeSoulLink."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest import mock
+
+try:
+    from .bridge import parse_args as parse_bridge_args, parse_relay_endpoint
+    from .config import (
+        CONFIG_ENV_VAR,
+        ConfigError,
+        DEFAULT_RELAY_HOST,
+        DEFAULT_RELAY_PORT,
+        load_config,
+    )
+    from .relay_server import parse_args as parse_relay_args
+except ImportError:
+    from bridge import parse_args as parse_bridge_args, parse_relay_endpoint  # type: ignore[no-redef]
+    from config import (  # type: ignore[no-redef]
+        CONFIG_ENV_VAR,
+        ConfigError,
+        DEFAULT_RELAY_HOST,
+        DEFAULT_RELAY_PORT,
+        load_config,
+    )
+    from relay_server import parse_args as parse_relay_args  # type: ignore[no-redef]
+
+EXAMPLE_CONFIG_PATH = Path(__file__).resolve().parent / "soullink.example.toml"
+
+
+class SoulLinkConfigTest(unittest.TestCase):
+    def test_example_config_is_valid(self) -> None:
+        cfg = load_config(EXAMPLE_CONFIG_PATH)
+        self.assertEqual(cfg.source_path, EXAMPLE_CONFIG_PATH)
+        self.assertEqual(cfg.relay.host, "0.0.0.0")
+        self.assertEqual(cfg.relay.port, 43383)
+        self.assertEqual(cfg.relay.max_room_size, 2)
+        self.assertEqual(cfg.relay.write_timeout, 10.0)
+        self.assertEqual(cfg.relay.close_timeout, 1.0)
+        self.assertEqual(cfg.relay.send_queue_size, 256)
+        self.assertEqual(cfg.bridge.relay, "127.0.0.1:43383")
+        self.assertEqual(cfg.bridge.room, "johto-duo")
+        self.assertEqual(cfg.bridge.backend, "procmem")
+        self.assertEqual(cfg.bridge.process, "melonDS,desmume")
+        self.assertIsNone(cfg.bridge.state_file)
+
+    def test_relay_cli_loads_toml_and_cli_overrides_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "soullink.toml"
+            cfg_path.write_text(
+                """
+[relay]
+host = "127.0.0.1"
+port = 51234
+max_room_size = 4
+verbose = true
+
+[relay.timeouts]
+write = 25.5
+close = 2.5
+send_queue_size = 512
+""".strip(),
+                encoding="utf-8",
+            )
+
+            args = parse_relay_args(["--config", str(cfg_path)])
+            self.assertEqual(args.config, str(cfg_path))
+            self.assertEqual(args.host, "127.0.0.1")
+            self.assertEqual(args.port, 51234)
+            self.assertEqual(args.max_room_size, 4)
+            self.assertTrue(args.verbose)
+            self.assertEqual(args.write_timeout, 25.5)
+            self.assertEqual(args.close_timeout, 2.5)
+            self.assertEqual(args.send_queue_size, 512)
+
+            # Explicit CLI flags override TOML values
+            overridden = parse_relay_args(
+                ["--config", str(cfg_path), "--host", "0.0.0.0", "--port", "40000", "--max-room-size", "3"]
+            )
+            self.assertEqual(overridden.host, "0.0.0.0")
+            self.assertEqual(overridden.port, 40000)
+            self.assertEqual(overridden.max_room_size, 3)
+            self.assertTrue(overridden.verbose)
+
+    def test_bridge_cli_loads_toml_and_cli_overrides_toml(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "soullink.toml"
+            cfg_path.write_text(
+                """
+[bridge]
+relay_host = "10.0.0.42"
+relay_port = 44444
+room = "kanto-run"
+backend = "mmap"
+poll_interval = 0.05
+inspect = true
+state_file = "/tmp/custom_state.json"
+verbose = true
+
+[bridge.procmem]
+process = ["melonDS", "desmume-cli"]
+pid = 9999
+
+[bridge.mmap]
+file = "/tmp/custom_mb.bin"
+
+[bridge.timeouts]
+reconnect_base = 0.5
+reconnect_max = 15.0
+max_rx_pending = 256
+rx_stall = 20.0
+send = 8.0
+close = 2.0
+""".strip(),
+                encoding="utf-8",
+            )
+
+            args = parse_bridge_args(["--config", str(cfg_path)])
+            self.assertEqual(args.config, str(cfg_path))
+            self.assertEqual(args.relay, "10.0.0.42:44444")
+            self.assertEqual(args.room, "kanto-run")
+            self.assertEqual(args.backend, "mmap")
+            self.assertEqual(args.pid, 9999)
+            self.assertEqual(args.process, "melonDS,desmume-cli")
+            self.assertEqual(args.mmap_file, "/tmp/custom_mb.bin")
+            self.assertEqual(args.poll_interval, 0.05)
+            self.assertTrue(args.inspect)
+            self.assertEqual(args.state_file, "/tmp/custom_state.json")
+            self.assertTrue(args.verbose)
+            self.assertEqual(args.reconnect_base, 0.5)
+            self.assertEqual(args.reconnect_max, 15.0)
+            self.assertEqual(args.max_rx_pending, 256)
+            self.assertEqual(args.rx_stall_timeout, 20.0)
+            self.assertEqual(args.send_timeout, 8.0)
+            self.assertEqual(args.close_timeout, 2.0)
+
+            overridden = parse_bridge_args(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--relay",
+                    "127.0.0.1:43383",
+                    "--room",
+                    "override",
+                    "--backend",
+                    "procmem",
+                    "--pid",
+                    "1234",
+                ]
+            )
+            self.assertEqual(overridden.relay, "127.0.0.1:43383")
+            self.assertEqual(overridden.room, "override")
+            self.assertEqual(overridden.backend, "procmem")
+            self.assertEqual(overridden.pid, 1234)
+            self.assertTrue(overridden.inspect)
+
+    def test_ipv6_relay_host_and_port_formatting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "soullink.toml"
+            cfg_path.write_text(
+                """
+[bridge]
+relay_host = "::1"
+relay_port = 43399
+""".strip(),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.bridge.relay, "[::1]:43399")
+            self.assertEqual(parse_relay_endpoint(cfg.bridge.relay), ("::1", 43399))
+
+    def test_auto_discovery_env_var_and_no_config(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "soullink.toml"
+            cfg_path.write_text("[relay]\nport = 45555\n", encoding="utf-8")
+
+            # Auto-discovery from search_paths
+            auto_cfg = load_config(search_paths=[cfg_path])
+            self.assertEqual(auto_cfg.relay.port, 45555)
+            self.assertEqual(auto_cfg.source_path, cfg_path)
+
+            # Env var discovery
+            with mock.patch.dict(os.environ, {CONFIG_ENV_VAR: str(cfg_path)}):
+                env_args = parse_relay_args([])
+                self.assertEqual(env_args.port, 45555)
+
+                # --no-config bypasses env var and local files
+                ignored = parse_relay_args(["--no-config"])
+                self.assertIsNone(ignored.config)
+                self.assertEqual(ignored.host, DEFAULT_RELAY_HOST)
+                self.assertEqual(ignored.port, DEFAULT_RELAY_PORT)
+
+    def test_validation_errors(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does_not_exist.toml"
+            with self.assertRaises(ConfigError):
+                load_config(missing)
+
+            cases = [
+                ("unknown_root", "[unknown]\nfoo = 1\n"),
+                ("unknown_relay_key", "[relay]\nunknown_opt = 1\n"),
+                ("bad_port_type", "[relay]\nport = true\n"),
+                ("bad_max_room_size", "[relay]\nmax_room_size = 1\n"),
+                ("both_relay_and_host", '[bridge]\nrelay = "127.0.0.1:43383"\nrelay_host = "127.0.0.1"\n'),
+                ("bad_backend", '[bridge]\nbackend = "tcp"\n'),
+                ("bad_room", '[bridge]\nroom = "0123456789abcdef"\n'),
+                ("bad_reconnect_order", "[bridge.timeouts]\nreconnect_base = 5.0\nreconnect_max = 1.0\n"),
+                ("invalid_toml", "[relay\nport = 1234\n"),
+            ]
+            for name, content in cases:
+                with self.subTest(case=name):
+                    path = Path(tmp) / f"{name}.toml"
+                    path.write_text(content, encoding="utf-8")
+                    with self.assertRaises(ConfigError):
+                        load_config(path)
+
+    def test_cli_rejects_config_combined_with_no_config(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse_relay_args(["--config", str(EXAMPLE_CONFIG_PATH), "--no-config"])
+        with self.assertRaises(SystemExit):
+            parse_bridge_args(["--config", str(EXAMPLE_CONFIG_PATH), "--no-config"])
+
+
+if __name__ == "__main__":
+    unittest.main()

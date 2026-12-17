@@ -19,6 +19,8 @@ Ferramentas de PC (100% biblioteca padrão do Python 3, **zero dependências pip
 | Arquivo | Função |
 | --- | --- |
 | `protocol.py` | Codec binário do protocolo (little-endian) e layout exato da `SoulLinkMailbox` (8288 bytes), espelhando as structs C da ROM byte-a-byte. |
+| `config.py` | Carregador e validador de configuração unificada em TOML (`soullink.toml`), usando apenas `tomllib` da stdlib. |
+| `soullink.example.toml` | Modelo documentado de configuração TOML para o `relay_server.py` e o `bridge.py`. |
 | `relay_server.py` | Mini Relay TCP leve (`asyncio`) baseado em salas (estilo Anchor), com suporte a reconexão automática pelo mesmo `trainerId` e limite de peers por sala. |
 | `bridge.py` | Bridge de PC que conecta a RAM Mailbox do emulador ao Mini Relay TCP, com reconexão exponencial, live inspector (`--inspect`) e espelho JSON opcional (`--state-file`). |
 | `emu_bridge.lua` | Script Lua leve para **BizHawk** e **DeSmuME** que espelha a `SoulLinkMailbox` da Main RAM ARM9 para um arquivo compartilhado usado por `bridge.py --backend mmap`. |
@@ -28,7 +30,7 @@ Ferramentas de PC (100% biblioteca padrão do Python 3, **zero dependências pip
 
 ## Requisitos
 
-- **Python 3.10+** (nenhum pacote externo necessário).
+- **Python 3.11+** (nenhum pacote externo necessário; `tomllib` da stdlib é usado para ler `.toml`).
 - Emulador Nintendo DS:
   - **Linux (melonDS / DeSmuME)**: acesso direto via `/proc/<pid>/mem` (`--backend procmem`).
   - **Windows / macOS / Linux (BizHawk / DeSmuME)**: via script Lua `emu_bridge.lua` + `--backend mmap`.
@@ -36,6 +38,20 @@ Ferramentas de PC (100% biblioteca padrão do Python 3, **zero dependências pip
 ---
 
 ## Como Usar
+
+### 0. Configuração via TOML (Opcional)
+
+Em vez de passar todas as flags pela linha de comando toda vez, você pode copiar o modelo `tools/soullink/soullink.example.toml` para `soullink.toml` (na raiz ou em `tools/soullink/soullink.toml` — já ignorado pelo `.gitignore`) e ajustar as seções `[relay]` e `[bridge]`:
+
+```bash
+cp tools/soullink/soullink.example.toml tools/soullink/soullink.toml
+python3 tools/soullink/relay_server.py
+python3 tools/soullink/bridge.py
+```
+
+- **Precedência:** flags da CLI > arquivo TOML > valores padrão.
+- **Descoberta automática:** sem `--config`, os scripts verificam `SOULLINK_CONFIG`, depois `./soullink.toml` e por fim `tools/soullink/soullink.toml`.
+- **Flags dedicadas:** use `--config caminho.toml` para apontar outro arquivo ou `--no-config` para ignorar qualquer `soullink.toml` local.
 
 ### 1. Subir o Mini Relay TCP
 

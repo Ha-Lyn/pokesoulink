@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable, Optional
 
 try:
+    from .config import ConfigError, load_config
     from .protocol import (
         FullSnapshotPayload,
         HandshakePayload,
@@ -79,6 +80,7 @@ try:
     )
     from .relay_server import read_framed_packet
 except ImportError:
+    from config import ConfigError, load_config  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
         FullSnapshotPayload,
         HandshakePayload,
@@ -1423,6 +1425,11 @@ class SoulLinkBridge:
 
 
 def parse_relay_endpoint(endpoint: str) -> tuple[str, int]:
+    if endpoint.startswith("[") and "]" in endpoint:
+        host, rest = endpoint[1:].split("]", 1)
+        if rest.startswith(":"):
+            return host or "127.0.0.1", int(rest[1:])
+        return host or "127.0.0.1", 43383
     if ":" not in endpoint:
         return endpoint, 43383
     host, port_s = endpoint.rsplit(":", 1)
@@ -1434,8 +1441,18 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         description="PokeSoulLink Emulator RAM Mailbox Bridge & Live Inspector"
     )
     parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to TOML configuration file (default: auto-detect soullink.toml)",
+    )
+    parser.add_argument(
+        "--no-config",
+        action="store_true",
+        help="Ignore any local soullink.toml or SOULLINK_CONFIG file",
+    )
+    parser.add_argument(
         "--relay",
-        default="127.0.0.1:43383",
+        default=None,
         help="Relay server host:port (default: 127.0.0.1:43383)",
     )
     parser.add_argument(
@@ -1446,7 +1463,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--backend",
         choices=("procmem", "mmap"),
-        default="procmem",
+        default=None,
         help="Memory backend: 'procmem' (Linux /proc/<pid>/mem) or 'mmap' (shared file)",
     )
     parser.add_argument(
@@ -1457,24 +1474,25 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--process",
-        default="melonDS,desmume",
+        default=None,
         help="Process name(s) to match for --backend procmem (default: melonDS,desmume)",
     )
     parser.add_argument(
         "--file",
         dest="mmap_file",
-        default="/tmp/pokesoullink_mailbox.bin",
+        default=None,
         help="Shared mailbox file path for --backend mmap",
     )
     parser.add_argument(
         "--poll-interval",
         type=float,
-        default=0.02,
+        default=None,
         help="Mailbox polling interval in seconds (default: 0.02)",
     )
     parser.add_argument(
         "--inspect",
         action="store_true",
+        default=None,
         help="Print live decoded SoulLink packets to stdout",
     )
     parser.add_argument(
@@ -1486,9 +1504,38 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         "-v",
         "--verbose",
         action="store_true",
+        default=None,
         help="Enable debug logging",
     )
     args = parser.parse_args(argv)
+    if args.config is not None and args.no_config:
+        parser.error("Cannot combine --config with --no-config")
+    try:
+        loaded = load_config(args.config, no_config=args.no_config)
+    except ConfigError as exc:
+        parser.error(f"Invalid config: {exc}")
+
+    bridge_cfg = loaded.bridge
+    args.config = str(loaded.source_path) if loaded.source_path is not None else None
+    args.relay = args.relay if args.relay is not None else bridge_cfg.relay
+    args.room = args.room if args.room is not None else bridge_cfg.room
+    args.backend = args.backend if args.backend is not None else bridge_cfg.backend
+    args.pid = args.pid if args.pid is not None else bridge_cfg.pid
+    args.process = args.process if args.process is not None else bridge_cfg.process
+    args.mmap_file = args.mmap_file if args.mmap_file is not None else bridge_cfg.mmap_file
+    args.poll_interval = (
+        args.poll_interval if args.poll_interval is not None else bridge_cfg.poll_interval
+    )
+    args.inspect = args.inspect if args.inspect is not None else bridge_cfg.inspect
+    args.state_file = args.state_file if args.state_file is not None else bridge_cfg.state_file
+    args.verbose = args.verbose if args.verbose is not None else bridge_cfg.verbose
+    args.reconnect_base = bridge_cfg.reconnect_base
+    args.reconnect_max = bridge_cfg.reconnect_max
+    args.max_rx_pending = bridge_cfg.max_rx_pending
+    args.rx_stall_timeout = bridge_cfg.rx_stall_timeout
+    args.send_timeout = bridge_cfg.send_timeout
+    args.close_timeout = bridge_cfg.close_timeout
+
     if args.room is not None:
         try:
             args.room = validate_room_code(args.room)
@@ -1498,6 +1545,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 
 
 async def _run_cli(args: argparse.Namespace) -> None:
+    if args.config:
+        logger.info("Loaded configuration from %s", args.config)
     relay_host, relay_port = parse_relay_endpoint(args.relay)
     if args.backend == "mmap":
         backend: MailboxBackend = MmapFileBackend(args.mmap_file)
@@ -1516,6 +1565,12 @@ async def _run_cli(args: argparse.Namespace) -> None:
         poll_interval=args.poll_interval,
         inspect=args.inspect,
         state_file=args.state_file,
+        reconnect_base=args.reconnect_base,
+        reconnect_max=args.reconnect_max,
+        max_rx_pending=args.max_rx_pending,
+        rx_stall_timeout=args.rx_stall_timeout,
+        send_timeout=args.send_timeout,
+        close_timeout=args.close_timeout,
     )
     await bridge.start()
 
