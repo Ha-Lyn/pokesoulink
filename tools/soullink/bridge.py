@@ -1511,7 +1511,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     if args.config is not None and args.no_config:
         parser.error("Cannot combine --config with --no-config")
     try:
-        loaded = load_config(args.config, no_config=args.no_config)
+        loaded = load_config(args.config, no_config=args.no_config, section="bridge")
     except ConfigError as exc:
         parser.error(f"Invalid config: {exc}")
 

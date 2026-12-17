@@ -179,8 +179,10 @@ relay_port = 43399
             cfg_path = Path(tmp) / "soullink.toml"
             cfg_path.write_text("[relay]\nport = 45555\n", encoding="utf-8")
 
-            # Auto-discovery from search_paths
-            auto_cfg = load_config(search_paths=[cfg_path])
+            # Auto-discovery from search_paths (isolated from developer SOULLINK_CONFIG)
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(CONFIG_ENV_VAR, None)
+                auto_cfg = load_config(search_paths=[cfg_path])
             self.assertEqual(auto_cfg.relay.port, 45555)
             self.assertEqual(auto_cfg.source_path, cfg_path)
 
@@ -206,6 +208,11 @@ relay_port = 43399
                 ("unknown_relay_key", "[relay]\nunknown_opt = 1\n"),
                 ("bad_port_type", "[relay]\nport = true\n"),
                 ("bad_max_room_size", "[relay]\nmax_room_size = 1\n"),
+                ("bad_send_queue_size_top", "[relay]\nsend_queue_size = 2\n"),
+                ("bad_send_queue_size_nested", "[relay.timeouts]\nsend_queue_size = 2\n"),
+                ("inf_rx_stall_timeout", "[bridge.timeouts]\nrx_stall = inf\n"),
+                ("nan_write_timeout", "[relay.timeouts]\nwrite = nan\n"),
+                ("neg_inf_poll_interval", "[bridge]\npoll_interval = -inf\n"),
                 ("both_relay_and_host", '[bridge]\nrelay = "127.0.0.1:43383"\nrelay_host = "127.0.0.1"\n'),
                 ("bad_backend", '[bridge]\nbackend = "tcp"\n'),
                 ("bad_room", '[bridge]\nroom = "0123456789abcdef"\n'),
@@ -218,6 +225,31 @@ relay_port = 43399
                     path.write_text(content, encoding="utf-8")
                     with self.assertRaises(ConfigError):
                         load_config(path)
+
+    def test_send_queue_size_minimum_three_accepted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "min_queue.toml"
+            cfg_path.write_text("[relay.timeouts]\nsend_queue_size = 3\n", encoding="utf-8")
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.relay.send_queue_size, 3)
+
+    def test_section_isolation_between_relay_and_bridge(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_bridge = Path(tmp) / "bad_bridge.toml"
+            bad_bridge.write_text(
+                '[relay]\nport = 44445\n[bridge]\nroom = "0123456789abcdef"\nunknown = 1\n',
+                encoding="utf-8",
+            )
+            relay_args = parse_relay_args(["--config", str(bad_bridge)])
+            self.assertEqual(relay_args.port, 44445)
+
+            bad_relay = Path(tmp) / "bad_relay.toml"
+            bad_relay.write_text(
+                '[relay]\nmax_room_size = 1\nunknown = 1\n[bridge]\nroom = "johto-duo"\n',
+                encoding="utf-8",
+            )
+            bridge_args = parse_bridge_args(["--config", str(bad_relay)])
+            self.assertEqual(bridge_args.room, "johto-duo")
 
     def test_cli_rejects_config_combined_with_no_config(self) -> None:
         with self.assertRaises(SystemExit):

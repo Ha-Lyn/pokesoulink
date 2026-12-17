@@ -8,6 +8,7 @@ Supports a unified `soullink.toml` file with `[relay]` and `[bridge]` sections.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 import os
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
@@ -36,6 +37,7 @@ DEFAULT_RELAY_HOST = "0.0.0.0"
 DEFAULT_RELAY_PORT = 43383
 MIN_MAX_ROOM_SIZE = 2
 DEFAULT_MAX_ROOM_SIZE = 2
+MIN_RELAY_SEND_QUEUE_SIZE = 3
 DEFAULT_RELAY_SEND_QUEUE_SIZE = 256
 DEFAULT_RELAY_WRITE_TIMEOUT = 10.0
 DEFAULT_RELAY_CLOSE_TIMEOUT = 1.0
@@ -139,6 +141,8 @@ def _expect_float(value: Any, key: str, *, min_exclusive: Optional[float] = None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise ConfigError(f"'{key}' must be a number, got {type(value).__name__}")
     parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ConfigError(f"'{key}' must be a finite number, got {parsed}")
     if min_exclusive is not None and parsed <= min_exclusive:
         raise ConfigError(f"'{key}' must be > {min_exclusive}, got {parsed}")
     return parsed
@@ -181,7 +185,9 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
     if "close_timeout" in raw:
         cfg.close_timeout = _expect_float(raw["close_timeout"], "relay.close_timeout", min_exclusive=0.0)
     if "send_queue_size" in raw:
-        cfg.send_queue_size = _expect_int(raw["send_queue_size"], "relay.send_queue_size", min_value=1)
+        cfg.send_queue_size = _expect_int(
+            raw["send_queue_size"], "relay.send_queue_size", min_value=MIN_RELAY_SEND_QUEUE_SIZE
+        )
 
     if "timeouts" in raw:
         timeouts = _require_table(raw["timeouts"], "relay.timeouts")
@@ -196,7 +202,9 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
             cfg.close_timeout = _expect_float(timeouts["close"], "relay.timeouts.close", min_exclusive=0.0)
         if "send_queue_size" in timeouts:
             cfg.send_queue_size = _expect_int(
-                timeouts["send_queue_size"], "relay.timeouts.send_queue_size", min_value=1
+                timeouts["send_queue_size"],
+                "relay.timeouts.send_queue_size",
+                min_value=MIN_RELAY_SEND_QUEUE_SIZE,
             )
 
     return cfg
@@ -396,17 +404,25 @@ def _parse_process_list(value: Any, key: str) -> str:
     raise ConfigError(f"'{key}' must be a string or list of strings, got {type(value).__name__}")
 
 
-def parse_config_dict(data: Mapping[str, Any], *, source_path: Optional[Path] = None) -> SoulLinkConfig:
+def parse_config_dict(
+    data: Mapping[str, Any],
+    *,
+    source_path: Optional[Path] = None,
+    section: Optional[str] = None,
+) -> SoulLinkConfig:
+    if section not in (None, "relay", "bridge"):
+        raise ValueError(f"Unsupported config section filter: {section!r}")
     if not isinstance(data, Mapping):
         raise ConfigError("TOML root must be a table")
-    _check_allowed_keys(data, frozenset({"relay", "bridge"}), "root")
+    if section is None:
+        _check_allowed_keys(data, frozenset({"relay", "bridge"}), "root")
 
     relay_cfg = RelayConfig()
     bridge_cfg = BridgeConfig()
 
-    if "relay" in data:
+    if section in (None, "relay") and "relay" in data:
         relay_cfg = _parse_relay_section(_require_table(data["relay"], "relay"))
-    if "bridge" in data:
+    if section in (None, "bridge") and "bridge" in data:
         bridge_cfg = _parse_bridge_section(_require_table(data["bridge"], "bridge"))
 
     return SoulLinkConfig(relay=relay_cfg, bridge=bridge_cfg, source_path=source_path)
@@ -457,6 +473,7 @@ def load_config(
     *,
     no_config: bool = False,
     search_paths: Optional[Sequence[Path]] = None,
+    section: Optional[str] = None,
 ) -> SoulLinkConfig:
     """Load and validate a SoulLink TOML configuration file, falling back to defaults."""
     resolved = resolve_config_path(
@@ -482,4 +499,4 @@ def load_config(
     except (UnicodeDecodeError, ValueError) as exc:
         raise ConfigError(f"Failed to parse TOML file '{resolved}': {exc}") from exc
 
-    return parse_config_dict(parsed, source_path=resolved)
+    return parse_config_dict(parsed, source_path=resolved, section=section)
