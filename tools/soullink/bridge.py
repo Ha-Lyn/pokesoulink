@@ -150,6 +150,11 @@ class MailboxBackend(ABC):
     def is_attached(self) -> bool:
         """True when connected to a valid `SoulLinkMailbox` memory region."""
 
+    @property
+    def attach_description(self) -> str:
+        """Human-readable description of the attached mailbox target for logging."""
+        return type(self).__name__
+
     @abstractmethod
     def attach(self) -> bool:
         """Attempt to locate and validate the mailbox. Returns True on success."""
@@ -220,6 +225,10 @@ class MmapFileBackend(MailboxBackend):
     @property
     def is_attached(self) -> bool:
         return self._attached and self._mm is not None
+
+    @property
+    def attach_description(self) -> str:
+        return f"mmap mailbox '{self.path}'"
 
     def _ensure_mapped(self) -> None:
         if self._mm is not None:
@@ -326,15 +335,22 @@ class ProcMemBackend(MailboxBackend):
             and self._base_addr is not None
         )
 
-    def _find_process_pid(self) -> Optional[int]:
+    @property
+    def attach_description(self) -> str:
+        if self._pid is not None and self._base_addr is not None:
+            return f"PID {self._pid} mailbox at 0x{self._base_addr:016X}"
+        return "ProcMemBackend"
+
+    def _find_process_pids(self) -> list[int]:
         if self.configured_pid is not None:
-            return self.configured_pid if Path(f"/proc/{self.configured_pid}").exists() else None
+            return [self.configured_pid] if Path(f"/proc/{self.configured_pid}").exists() else []
 
         my_pid = os.getpid()
         proc_root = Path("/proc")
         if not proc_root.is_dir():
-            return None
+            return []
 
+        matched_pids: list[int] = []
         for entry in proc_root.iterdir():
             if not entry.name.isdigit():
                 continue
@@ -348,10 +364,11 @@ class ProcMemBackend(MailboxBackend):
             except OSError:
                 continue
 
-            for target in self.process_names:
-                if target in comm or target in cmdline:
-                    return cand_pid
-        return None
+            if any(target in comm or target in cmdline for target in self.process_names):
+                matched_pids.append(cand_pid)
+
+        matched_pids.sort()
+        return matched_pids
 
     @staticmethod
     def _parse_writable_anon_regions(pid: int) -> list[tuple[int, int]]:
@@ -442,38 +459,51 @@ class ProcMemBackend(MailboxBackend):
 
     def attach(self) -> bool:
         self.detach()
-        pid = self._find_process_pid()
-        if pid is None:
+        pids = self._find_process_pids()
+        if not pids:
             return False
 
-        mem_path = f"/proc/{pid}/mem"
-        try:
-            mem_fd = os.open(mem_path, os.O_RDWR)
-        except PermissionError:
+        denied_paths: list[str] = []
+        for pid in pids:
+            mem_path = f"/proc/{pid}/mem"
+            try:
+                mem_fd = os.open(mem_path, os.O_RDWR)
+            except PermissionError:
+                denied_paths.append(mem_path)
+                logger.debug("Permission denied opening %s", mem_path)
+                continue
+            except OSError as exc:
+                logger.debug("Could not open %s: %s", mem_path, exc)
+                continue
+
+            try:
+                base_addr = self._scan_for_mailbox(pid, mem_fd)
+            except Exception:
+                os.close(mem_fd)
+                raise
+
+            if base_addr is None:
+                os.close(mem_fd)
+                logger.debug("No SoulLink mailbox found in PID %d", pid)
+                continue
+
+            self._pid = pid
+            self._mem_fd = mem_fd
+            self._base_addr = base_addr
+            self._attached = True
+            logger.debug(
+                "Located mailbox in PID %d at 0x%016X",
+                self._pid,
+                self._base_addr,
+            )
+            return True
+
+        for mem_path in denied_paths:
             logger.error(
                 "Permission denied opening %s. Try setting ptrace_scope=0 or running with matching permissions.",
                 mem_path,
             )
-            return False
-        except OSError as exc:
-            logger.debug("Could not open %s: %s", mem_path, exc)
-            return False
-
-        base_addr = self._scan_for_mailbox(pid, mem_fd)
-        if base_addr is None:
-            os.close(mem_fd)
-            return False
-
-        self._pid = pid
-        self._mem_fd = mem_fd
-        self._base_addr = base_addr
-        self._attached = True
-        logger.info(
-            "Attached to PID %d mailbox at 0x%016X",
-            self._pid,
-            self._base_addr,
-        )
-        return True
+        return False
 
     def detach(self) -> None:
         self._attached = False
@@ -1172,6 +1202,8 @@ class SoulLinkBridge:
                     self.backend.detach()
                     await asyncio.sleep(max(self.poll_interval, 0.05))
                     continue
+
+                logger.info("Attached to %s", self.backend.attach_description)
 
                 if self._relay_connected and not reset_handled:
                     # Notify freshly attached ROM that relay is already up; send

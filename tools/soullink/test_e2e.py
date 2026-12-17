@@ -1268,6 +1268,105 @@ class TestProtocolAndMailbox(unittest.TestCase):
         finally:
             anon.close()
 
+    def test_procmem_backend_tries_subsequent_matching_pids(self) -> None:
+        """Issue #21: ProcMemBackend tries all matching PIDs when earlier ones lack a mailbox or cannot be opened."""
+        # 1) _find_process_pids() collects all matching PIDs in sorted order, skipping self.
+        with tempfile.TemporaryDirectory(prefix="soullink_fake_proc_") as tmpdir:
+            fake_proc = Path(tmpdir)
+            for pid, comm, cmdline in (
+                (400, "melonDS", b"/usr/bin/melonDS\x00game2.nds"),
+                (150, "bash", b"/bin/bash\x00"),
+                (200, "melonDS", b"/usr/bin/melonDS\x00game1.nds"),
+                (os.getpid(), "melonDS", b"melonDS"),
+                (350, "desmume-cli", b"desmume-cli\x00rom.nds"),
+            ):
+                pdir = fake_proc / str(pid)
+                pdir.mkdir(exist_ok=True)
+                (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+                (pdir / "cmdline").write_bytes(cmdline)
+
+            backend = ProcMemBackend(process_name="melonDS,desmume")
+            real_path = Path
+
+            def _fake_path(arg: str | os.PathLike[str]) -> Path:
+                if str(arg) == "/proc":
+                    return fake_proc
+                return real_path(arg)
+
+            with mock.patch("tools.soullink.bridge.Path" if ProcMemBackend.__module__.startswith("tools.") else "bridge.Path", side_effect=_fake_path):
+                self.assertEqual(backend._find_process_pids(), [200, 350, 400])
+
+        # 2) First PID has no mailbox, second PID has valid mailbox -> closes first fd and attaches to second.
+        backend = ProcMemBackend(process_name="melonDS")
+        closed_fds: list[int] = []
+        opened_paths: list[str] = []
+
+        def _open_two(path: str, flags: int) -> int:
+            opened_paths.append(path)
+            return 101 if path == "/proc/200/mem" else 102
+
+        def _scan_two(pid: int, mem_fd: int) -> Optional[int]:
+            return None if pid == 200 else 0x7F0000100000
+
+        with (
+            mock.patch.object(backend, "_find_process_pids", return_value=[200, 400]),
+            mock.patch("os.open", side_effect=_open_two),
+            mock.patch("os.close", side_effect=closed_fds.append),
+            mock.patch.object(backend, "_scan_for_mailbox", side_effect=_scan_two),
+            self.assertNoLogs("soullink.bridge", level="INFO"),
+        ):
+            self.assertTrue(backend.attach())
+            self.assertEqual(opened_paths, ["/proc/200/mem", "/proc/400/mem"])
+            self.assertEqual(closed_fds, [101])
+            self.assertEqual(backend.pid, 400)
+            self.assertEqual(backend.base_addr, 0x7F0000100000)
+            self.assertEqual(backend.attach_description, "PID 400 mailbox at 0x00007F0000100000")
+            backend.detach()
+            self.assertEqual(closed_fds, [101, 102])
+
+        # 3) Earlier PIDs fail with PermissionError / FileNotFoundError; later PID succeeds without error log.
+        backend = ProcMemBackend(process_name="melonDS")
+        closed_fds.clear()
+
+        def _open_mixed(path: str, flags: int) -> int:
+            if path == "/proc/100/mem":
+                raise PermissionError("denied")
+            if path == "/proc/200/mem":
+                raise FileNotFoundError("exited")
+            return 103
+
+        with (
+            mock.patch.object(backend, "_find_process_pids", return_value=[100, 200, 300]),
+            mock.patch("os.open", side_effect=_open_mixed),
+            mock.patch("os.close", side_effect=closed_fds.append),
+            mock.patch.object(backend, "_scan_for_mailbox", return_value=0x2000),
+            self.assertNoLogs("soullink.bridge", level="INFO"),
+        ):
+            self.assertTrue(backend.attach())
+            self.assertEqual(backend.pid, 300)
+            backend.detach()
+            self.assertEqual(closed_fds, [103])
+
+        # 4) When no candidate succeeds and one raised PermissionError, log ERROR and return False.
+        backend = ProcMemBackend(process_name="melonDS")
+        closed_fds.clear()
+
+        def _open_all_fail(path: str, flags: int) -> int:
+            if path == "/proc/100/mem":
+                raise PermissionError("denied")
+            return 104
+
+        with (
+            mock.patch.object(backend, "_find_process_pids", return_value=[100, 200]),
+            mock.patch("os.open", side_effect=_open_all_fail),
+            mock.patch("os.close", side_effect=closed_fds.append),
+            mock.patch.object(backend, "_scan_for_mailbox", return_value=None),
+            self.assertLogs("soullink.bridge", level="ERROR") as logs,
+        ):
+            self.assertFalse(backend.attach())
+            self.assertEqual(closed_fds, [104])
+            self.assertTrue(any("/proc/100/mem" in msg for msg in logs.output))
+
 
 # ---------------------------------------------------------------------------
 # End-to-End Tests: Two Simulated ROMs + Two Bridges + Real TCP Relay
@@ -2043,6 +2142,71 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 timeout=3.0,
             )
             self.assertTrue(all(not t.done() for t in bridge_a._tasks))
+        finally:
+            await bridge_a.stop()
+            rom_a.close()
+
+    async def test_on_attach_failure_logs_attached_only_after_init_succeeds(self) -> None:
+        """Issue #21: 'Attached to PID ...' is logged only after _on_attach() succeeds."""
+        class _FlakyProcLikeBackend(MmapFileBackend):
+            def __init__(self, path: Path) -> None:
+                super().__init__(path)
+                self.attach_attempts = 0
+                self._fail_first_room_write = True
+
+            @property
+            def attach_description(self) -> str:
+                return "PID 4242 mailbox at 0x0000123400000000"
+
+            def attach(self) -> bool:
+                self.attach_attempts += 1
+                return super().attach()
+
+            def write_room_code(self, room: str) -> None:
+                if self._fail_first_room_write:
+                    self._fail_first_room_write = False
+                    raise OSError("Simulated emulator exit during _on_attach")
+                super().write_room_code(room)
+
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "attach_log_mb.bin",
+            save_path=self.tmp / "attach_log_save.json",
+            trainer_id=0x44440002,
+            trainer_name="GOLD",
+            room_code="log-room",
+        )
+        backend = _FlakyProcLikeBackend(self.tmp / "attach_log_mb.bin")
+        bridge_a = SoulLinkBridge(
+            backend=backend,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="log-room",
+            poll_interval=0.01,
+        )
+        try:
+            with self.assertLogs("soullink.bridge", level="INFO") as logs:
+                await bridge_a.start()
+                await tick_until(
+                    [rom_a],
+                    lambda: (
+                        backend.attach_attempts >= 2
+                        and backend.is_attached
+                        and rom_a.relay_connected
+                        and self.server.rooms_snapshot.get("log-room") == 1
+                    ),
+                    timeout=3.0,
+                )
+            attach_msgs = [
+                idx for idx, msg in enumerate(logs.output)
+                if "Attached to PID 4242 mailbox at 0x0000123400000000" in msg
+            ]
+            fail_msgs = [
+                idx for idx, msg in enumerate(logs.output)
+                if "Post-attach initialization failed" in msg
+            ]
+            self.assertEqual(len(fail_msgs), 1)
+            self.assertEqual(len(attach_msgs), 1)
+            self.assertGreater(attach_msgs[0], fail_msgs[0])
         finally:
             await bridge_a.stop()
             rom_a.close()
