@@ -30,9 +30,10 @@
 #define SOULLINK_ENCOUNTER_MAPSEC_COUNT 109u // MAPSEC_NEW_BARK_TOWN..MAPSEC_CLIFF_EDGE_GATE
 #define SOULLINK_ENCOUNTER_BYTES        32u  // 128 slots * 2 bits
 
-#define SL_SAVE_FLAG_PARTNER_REWIND_PENDING 0x0001u
-#define SL_SAVE_FLAG_INITIAL_LINK_DONE      0x0002u
-#define SL_SAVE_FLAG_LINK_REWIND_PENDING    0x0004u
+#define SL_SAVE_FLAG_PARTNER_REWIND_PENDING   0x0001u
+#define SL_SAVE_FLAG_INITIAL_LINK_DONE        0x0002u
+#define SL_SAVE_FLAG_LINK_REWIND_PENDING      0x0004u
+#define SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING 0x0008u
 
 enum SoulLinkPacketType {
     SL_PKT_HANDSHAKE      = 1,
@@ -106,6 +107,7 @@ enum SoulLinkEncounterState {
 // cancel an abandoned linked death without erasing a real local faint.
 #define SL_MON_FLAG_LOCAL_FAINT       0x1000u
 #define SL_MON_FLAG_EXTRA_ROUTE_CATCH 0x2000u
+#define SL_MON_FLAG_WILD_ENCOUNTER    0x4000u
 
 enum SoulLinkPairState {
     SL_PAIR_NONE           = 0,

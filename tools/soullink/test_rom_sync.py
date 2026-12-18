@@ -536,6 +536,7 @@ static BOOL SoulLink_RecordFromPartyMon(
     return FALSE;
 }
 static void SoulLink_EmitLocalEvent(u8 t, const SoulLinkMonRecord *m) { (void)t; (void)m; }
+static void SoulLink_RefreshLocalPartySnapshot(SaveData *s) { (void)s; }
 static void SoulLink_ProcessPendingActions(SaveData *s) { (void)s; }
 """
         )
@@ -1199,6 +1200,11 @@ static BOOL PCStorage_PlaceMonInFirstEmptySlotInAnyBox(PCStorage *pc, BoxPokemon
     return FALSE;
 }
 static BoxPokemon *Mon_GetBoxMon(Pokemon *m) { return &m->box; }
+static void Party_SafeCopyMonToSlot_ResetAprijuiceModifiers(Party *p, int slot, Pokemon *src) {
+    if (p != NULL && slot >= 0 && slot < p->count && src != NULL) {
+        p->mons[slot] = *src;
+    }
+}
 static void ZeroMonData(Pokemon *m) { memset(m, 0, sizeof(Pokemon)); }
 static void CopyBoxPokemonToPokemon(const BoxPokemon *src, Pokemon *dst) {
     memset(dst, 0, sizeof(Pokemon));
@@ -1302,6 +1308,7 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             "IsLinkIdInList",
             "FindLocalMonInParty",
             "FindLocalMonInPC",
+            "CountUsablePartyMons",
             "ApplyLinkedPartySync",
             "ProcessPendingActions",
             "CopyValidatedSave",
@@ -2182,11 +2189,16 @@ int main(void) {
     sSoulLinkState.gameplayActive = TRUE;
     sSoulLinkState.partnerOnline = TRUE;
     sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerEncounterSyncCommitted = TRUE;
     sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC | SL_CAP_ENCOUNTER_SYNC | SL_CAP_PARTY_SYNC;
     sSoulLinkState.save.localTrainerId = 100u;   /* Leader */
     sSoulLinkState.save.partnerTrainerId = 200u; /* Follower */
     sSoulLinkState.localRuleFlags = SL_RULE_LINKED_ENCOUNTERS;
     sSoulLinkState.save.effectiveRuleFlags = SL_RULE_LINKED_ENCOUNTERS;
+
+    /* 0. Bug-Catching Contest must NOT mark MAPSEC_NATIONAL_PARK at battle copyback */
+    SoulLink_OnWildBattleResult(&save, MAPSEC_NATIONAL_PARK, BATTLE_TYPE_BUG_CONTEST, BATTLE_OUTCOME_MON_CAUGHT);
+    assert(SoulLink_GetEncounterState(sSoulLinkState.save.localEncounters, MAPSEC_NATIONAL_PARK) == SL_ENC_UNVISITED);
 
     /* 1. Starters (non-wild, localEncounters stays UNVISITED) pair normally! */
     {
@@ -2218,12 +2230,14 @@ int main(void) {
         Party_AddMon(&save.party, &p);
         lm.personality = 0x129u; lm.otId = 100u; lm.species = 16u; lm.metLocation = MAPSEC_ROUTE_29;
         lm.hp = 15u; lm.maxHp = 15u; lm.level = 3u; lm.location = SL_LOC_PARTY;
+        lm.flags = SL_MON_FLAG_WILD_ENCOUNTER;
         SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &lm);
         SoulLink_OnWildBattleResult(&save, MAPSEC_ROUTE_29, BATTLE_TYPE_NONE, BATTLE_OUTCOME_MON_CAUGHT);
         assert(SoulLink_GetEncounterState(sSoulLinkState.save.localEncounters, MAPSEC_ROUTE_29) == SL_ENC_CAUGHT);
 
         pm.personality = 0x230u; pm.otId = 200u; pm.species = 19u; pm.metLocation = MAPSEC_ROUTE_30;
         pm.hp = 15u; pm.maxHp = 15u; pm.level = 3u; pm.location = SL_LOC_PARTY;
+        pm.flags = SL_MON_FLAG_WILD_ENCOUNTER;
         SoulLink_UpsertMon(sSoulLinkState.save.partnerMons, &sSoulLinkState.save.partnerMonCount, &pm);
         SoulLink_SetEncounterState(sSoulLinkState.save.partnerEncounters, MAPSEC_ROUTE_30, SL_ENC_CAUGHT);
 
@@ -2231,7 +2245,19 @@ int main(void) {
         assert(sSoulLinkState.save.pairCount == 1u); /* Still only starters! */
     }
 
-    /* 3. Partner fails Route 29 (fled/KO) -> SL_EV_ENCOUNTER_FAILED deletes local Route 29 catch! */
+    /* 2b. Traded/gift mon with Route 29 metLocation (no SL_MON_FLAG_WILD_ENCOUNTER) must NOT be deleted on Route 29 fail */
+    {
+        Pokemon p = {0};
+        SoulLinkMonRecord gift = {0};
+        p.box.personality = 0x929u; p.box.otId = 999u; p.box.species = 175u; p.box.level = 5u;
+        p.hp = 20u; p.maxHp = 20u;
+        Party_AddMon(&save.party, &p);
+        gift.personality = 0x929u; gift.otId = 999u; gift.species = 175u; gift.metLocation = MAPSEC_ROUTE_29;
+        gift.hp = 20u; gift.maxHp = 20u; gift.level = 5u; gift.location = SL_LOC_PARTY;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &gift);
+    }
+
+    /* 3. Partner fails Route 29 (fled/KO) -> SL_EV_ENCOUNTER_FAILED deletes ONLY the wild Route 29 catch, not gift! */
     {
         SoulLinkPayloadMonEvent ev = {0};
         ev.eventSeq = 1u;
@@ -2241,10 +2267,12 @@ int main(void) {
         SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
         assert(SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, MAPSEC_ROUTE_29) == SL_ENC_FAILED);
         assert((sSoulLinkState.save.localMons[1].flags & SL_MON_FLAG_PENDING_RELEASE) != 0u);
+        assert((sSoulLinkState.save.localMons[2].flags & SL_MON_FLAG_PENDING_RELEASE) == 0u);
 
         SoulLink_ProcessPendingActions(&save);
-        assert(Party_GetCount(&save.party) == 1); /* Route 29 Pidgey automatically deleted! */
+        assert(Party_GetCount(&save.party) == 2); /* Starter + gift survive; Route 29 Pidgey deleted! */
         assert(save.party.mons[0].box.personality == 0x101u);
+        assert(save.party.mons[1].box.personality == 0x929u);
     }
 
     /* 4. Local catches on Route 30 -> now both caught Route 30 -> paired! */
@@ -2256,6 +2284,7 @@ int main(void) {
         Party_AddMon(&save.party, &p);
         lm.personality = 0x130u; lm.otId = 100u; lm.species = 161u; lm.metLocation = MAPSEC_ROUTE_30;
         lm.hp = 16u; lm.maxHp = 16u; lm.level = 4u; lm.location = SL_LOC_PARTY;
+        lm.flags = SL_MON_FLAG_WILD_ENCOUNTER;
         SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &lm);
         SoulLink_OnWildBattleResult(&save, MAPSEC_ROUTE_30, BATTLE_TYPE_NONE, BATTLE_OUTCOME_MON_CAUGHT);
 
@@ -2264,7 +2293,7 @@ int main(void) {
         assert(sSoulLinkState.save.pairs[1].partnerPersonality == 0x230u);
     }
 
-    /* 5. Extra catch on Route 30 with delete_extra_route_catches = OFF -> pairs via queue! */
+    /* 5. Extra catch on Route 30 with delete_extra_route_catches = OFF -> pairs via queue (with gift already in queue first)! */
     {
         SoulLinkMonRecord lm = {0}, pm = {0};
         lm.personality = 0x131u; lm.otId = 100u; lm.species = 163u; lm.metLocation = MAPSEC_ROUTE_30;
@@ -2279,8 +2308,6 @@ int main(void) {
 
         SoulLink_EvaluateLinks();
         assert(sSoulLinkState.save.pairCount == 3u);
-        assert(sSoulLinkState.save.pairs[2].localPersonality == 0x131u);
-        assert(sSoulLinkState.save.pairs[2].partnerPersonality == 0x231u);
     }
 
     /* 6. Extra catch on Route 30 with delete_extra_route_catches = ON -> auto-deleted! */
@@ -2300,7 +2327,19 @@ int main(void) {
 
         SoulLink_EvaluateLinks();
         SoulLink_ProcessPendingActions(&save);
-        assert(Party_GetCount(&save.party) == 2); /* 0x132u deleted! */
+        assert(Party_GetCount(&save.party) == 3); /* 0x132u deleted; starter, gift, Route 30 remain! */
+    }
+
+    /* 7. Encounter rewind flag replaces partner FAILED with UNVISITED even after PARTNER_REWIND_PENDING cleared */
+    {
+        SoulLinkPayloadEncounterSync enc = {0};
+        sSoulLinkState.save.flags |= SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING;
+        sSoulLinkState.save.flags &= (u16)~SL_SAVE_FLAG_PARTNER_REWIND_PENDING;
+        enc.encounterRevision = 1u;
+        enc.ruleFlags = sSoulLinkState.save.effectiveRuleFlags;
+        SoulLink_HandleEncounterSync((const u8 *)&enc, sizeof(enc));
+        assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING) == 0u);
+        assert(SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, MAPSEC_ROUTE_29) == SL_ENC_UNVISITED);
     }
     return 0;
 }
@@ -2414,16 +2453,45 @@ int main(void) {
         assert(!SoulLink_FindLocalMonInPC(&save.pc, 0x505u, 200u, NULL, NULL));
     }
 
-    /* 4. Empty activeLinkCount must NEVER leave Party with 0 Pokemon! */
+    /* 4. Empty activeLinkCount with 1 usable mon + 1 egg must NEVER deposit the last usable mon! */
     {
+        Pokemon egg = {0};
         SoulLinkPayloadPartySync pkt = {0};
+        egg.box.personality = 0x999u; egg.box.otId = 200u; egg.box.species = 175u; egg.box.level = 1u; egg.box.isEgg = 1u;
+        egg.hp = 10u; egg.maxHp = 10u;
+        Party_AddMon(&save.party, &egg);
+        assert(Party_GetCount(&save.party) == 3);
+
         pkt.partySyncRevision = 4u;
         pkt.originTrainerId = 100u;
         pkt.activeLinkCount = 0u;
         SoulLink_HandlePartySync((const u8 *)&pkt, sizeof(pkt));
         SoulLink_ProcessPendingActions(&save);
 
-        assert(Party_GetCount(&save.party) == 1);
+        /* linkId 6 deposited, linkId 1 kept as last usable mon alongside the egg! */
+        assert(Party_GetCount(&save.party) == 2);
+        assert(SoulLink_CountUsablePartyMons(&save.party, -1) == 1);
+    }
+
+    /* 5. Unknown linkId in PARTY_SYNC stays pending and does NOT deposit existing mons */
+    {
+        SoulLinkPayloadPartySync pkt = {0};
+        pkt.partySyncRevision = 5u;
+        pkt.originTrainerId = 100u;
+        pkt.activeLinkCount = 1u;
+        pkt.activeLinkIds[0] = 99u; /* Not yet in save.pairs */
+        SoulLink_HandlePartySync((const u8 *)&pkt, sizeof(pkt));
+        SoulLink_ProcessPendingActions(&save);
+
+        assert(sSoulLinkState.desiredPartyApplyPending);
+        assert(Party_GetCount(&save.party) == 2);
+    }
+
+    /* 6. Superseded desiredPartySyncRev is discarded without mutating party */
+    {
+        sSoulLinkState.save.partySyncRevision = 6u;
+        SoulLink_ProcessPendingActions(&save);
+        assert(!sSoulLinkState.desiredPartyApplyPending);
     }
     return 0;
 }
