@@ -936,6 +936,12 @@ static BOOL ValidateExtraChunkWithLegacy(
         *savenoOut = SaveArray_GetFooterSaveNo(buf, currentSize);
         return TRUE;
     }
+    if (idx == SOULLINK_EXTRA_SAVE_CHUNK_ID && currentSize > SOULLINK_SAVE_V2_SIZE) {
+        if (ValidateChunk(saveData, buf, idx, SOULLINK_SAVE_V2_SIZE)) {
+            *savenoOut = SaveArray_GetFooterSaveNo(buf, SOULLINK_SAVE_V2_SIZE);
+            return TRUE;
+        }
+    }
     if (idx == SOULLINK_EXTRA_SAVE_CHUNK_ID && currentSize > SOULLINK_SAVE_V1_SIZE) {
         if (ValidateChunk(saveData, buf, idx, SOULLINK_SAVE_V1_SIZE)) {
             *savenoOut = SaveArray_GetFooterSaveNo(buf, SOULLINK_SAVE_V1_SIZE);

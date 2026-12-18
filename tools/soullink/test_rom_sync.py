@@ -33,6 +33,8 @@ def _compile_and_run(code: str, name: str) -> None:
                 "-Wno-unused-parameter",
                 "-Wno-unused-but-set-variable",
                 "-Wno-pointer-to-int-cast",
+                "-iquote",
+                str(ROOT / "include"),
                 "-x",
                 "c",
                 "-",
@@ -62,6 +64,8 @@ class RomSyncTest(unittest.TestCase):
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t s16;
@@ -100,7 +104,15 @@ static void SoulLink_SendAck(u16 seq) { ack = seq; }
             "IsMonLinkEligible",
             "FindPairByLocal",
             "FindPairByPartner",
+            "FindPairByLinkId",
             "IsLinkLeader",
+            "GetEffectiveRuleFlags",
+            "IsLinkedEncountersEnabled",
+            "IsDeleteExtraRouteCatchesEnabled",
+            "IsLinkedPartyEnabled",
+            "IsTrackableEncounterMapSec",
+            "GetEncounterState",
+            "SetEncounterState",
             "AllocLinkId",
             "MarkLocalMonPendingDeath",
             "OnPartnerMonDied",
@@ -182,6 +194,8 @@ int main(void) {
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t s16;
@@ -219,7 +233,15 @@ static void SoulLink_SendAck(u16 seq) { lastAck = seq; }
             "IsMonLinkEligible",
             "FindPairByLocal",
             "FindPairByPartner",
+            "FindPairByLinkId",
             "IsLinkLeader",
+            "GetEffectiveRuleFlags",
+            "IsLinkedEncountersEnabled",
+            "IsDeleteExtraRouteCatchesEnabled",
+            "IsLinkedPartyEnabled",
+            "IsTrackableEncounterMapSec",
+            "GetEncounterState",
+            "SetEncounterState",
             "AllocLinkId",
             "MarkLocalMonPendingDeath",
             "OnPartnerMonDied",
@@ -405,6 +427,8 @@ int main(void) {
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t s16;
@@ -421,6 +445,9 @@ enum {
 #define SL_ROM_FLAG_TRACKING_ACTIVE (1u << 1)
 #define SL_BRIDGE_FLAG_RELAY_CONNECTED (1u << 0)
 #define SL_BRIDGE_FLAG_PARTNER_ONLINE  (1u << 1)
+#define SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS 0x0100u
+#define SL_BRIDGE_FLAG_RULE_DELETE_EXTRA      0x0200u
+#define SL_BRIDGE_FLAG_RULE_LINKED_PARTY      0x0400u
 #define SOULLINK_SCAN_INTERVAL_FRAMES      20u
 #define SOULLINK_HEARTBEAT_INTERVAL_FRAMES 180u
 #define SOULLINK_OUTBOX_RETRY_FRAMES       90u
@@ -528,7 +555,18 @@ static void SoulLink_ProcessPendingActions(SaveData *s) { (void)s; }
             "IsMonLinkEligible",
             "FindPairByLocal",
             "FindPairByPartner",
+            "FindPairByLinkId",
+            "RuleFlagsFromBridge",
             "IsLinkLeader",
+            "GetEffectiveRuleFlags",
+            "IsLinkedEncountersEnabled",
+            "IsDeleteExtraRouteCatchesEnabled",
+            "IsLinkedPartyEnabled",
+            "IsTrackableEncounterMapSec",
+            "GetEncounterState",
+            "SetEncounterState",
+            "SendEncounterSync",
+            "SendPartySync",
             "AllocLinkId",
             "MarkLocalMonPendingDeath",
             "OnPartnerMonDied",
@@ -740,6 +778,8 @@ int main(void) {
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t s16;
@@ -786,7 +826,15 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             "IsMonLinkEligible",
             "FindPairByLocal",
             "FindPairByPartner",
+            "FindPairByLinkId",
             "IsLinkLeader",
+            "GetEffectiveRuleFlags",
+            "IsLinkedEncountersEnabled",
+            "IsDeleteExtraRouteCatchesEnabled",
+            "IsLinkedPartyEnabled",
+            "IsTrackableEncounterMapSec",
+            "GetEncounterState",
+            "SetEncounterState",
             "AllocLinkId",
             "MarkLocalMonPendingDeath",
             "OnPartnerMonDied",
@@ -887,6 +935,8 @@ int main(void) {
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t s16;
@@ -1052,6 +1102,8 @@ int main(void) {
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef int16_t s16;
@@ -1129,6 +1181,24 @@ static BoxPokemon *PCStorage_GetMonByIndexPair(PCStorage *pc, u32 b, u32 s) {
 static void PCStorage_DeleteBoxMonByIndexPair(PCStorage *pc, u32 b, u32 s) {
     if (b < NUM_BOXES && s < MONS_PER_BOX) memset(&pc->boxes[b][s], 0, sizeof(BoxPokemon));
 }
+static BOOL PCStorage_PlaceMonInBoxByIndexPair(PCStorage *pc, u32 b, u32 s, BoxPokemon *m) {
+    if (b >= NUM_BOXES || s >= MONS_PER_BOX || m == NULL) return FALSE;
+    pc->boxes[b][s] = *m;
+    return TRUE;
+}
+static BOOL PCStorage_PlaceMonInFirstEmptySlotInAnyBox(PCStorage *pc, BoxPokemon *m) {
+    u32 b, s;
+    for (b = 0; b < NUM_BOXES; b++) {
+        for (s = 0; s < MONS_PER_BOX; s++) {
+            if (pc->boxes[b][s].species == SPECIES_NONE) {
+                pc->boxes[b][s] = *m;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
+}
+static BoxPokemon *Mon_GetBoxMon(Pokemon *m) { return &m->box; }
 static void ZeroMonData(Pokemon *m) { memset(m, 0, sizeof(Pokemon)); }
 static void CopyBoxPokemonToPokemon(const BoxPokemon *src, Pokemon *dst) {
     memset(dst, 0, sizeof(Pokemon));
@@ -1170,6 +1240,7 @@ static void SetMonData(Pokemon *m, int attr, const void *val) {
 } SoulLinkRuntimeState;
 static SoulLinkRuntimeState sSoulLinkState;
 static Pokemon sSoulLinkScratchMon;
+static BoxPokemon sSoulLinkScratchBoxMon;
 static u8 gTxLogType[32];
 static u16 gTxLogLen[32];
 static u8 gTxLogBuf[32][SOULLINK_MAX_PAYLOAD];
@@ -1204,7 +1275,15 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             "IsMonLinkEligible",
             "FindPairByLocal",
             "FindPairByPartner",
+            "FindPairByLinkId",
             "IsLinkLeader",
+            "GetEffectiveRuleFlags",
+            "IsLinkedEncountersEnabled",
+            "IsDeleteExtraRouteCatchesEnabled",
+            "IsLinkedPartyEnabled",
+            "IsTrackableEncounterMapSec",
+            "GetEncounterState",
+            "SetEncounterState",
             "AllocLinkId",
             "MarkLocalMonPendingDeath",
             "OnPartnerMonDied",
@@ -1215,9 +1294,15 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
             "EvaluateLinks",
             "HandleLinkSync",
             "HandleMonEvent",
+            "HandleEncounterSync",
+            "HandlePartySync",
             "TryPromoteAlivePCMonToParty",
             "DeleteLocalMonFromGame",
             "RefreshLocalPartySnapshot",
+            "IsLinkIdInList",
+            "FindLocalMonInParty",
+            "FindLocalMonInPC",
+            "ApplyLinkedPartySync",
             "ProcessPendingActions",
             "CopyValidatedSave",
         ):
@@ -1964,6 +2049,8 @@ int main(void) {
 #include <assert.h>
 #include <string.h>
 #include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
 typedef uint8_t u8;
 typedef uint16_t u16;
 typedef uint32_t u32;
@@ -2077,3 +2164,269 @@ int main(void) {
 """
         )
         _compile_and_run(code, "flash_v1_migration")
+
+    def test_linked_encounters_failed_deletes_partner_catch_and_extra_route_catches(self) -> None:
+        source, _, _ = self._soullink_base_harness()
+        code = (
+            self._linking_and_actions_harness()
+            + _extract_public_fn(
+                source,
+                "void SoulLink_OnWildBattleResult(SaveData *saveData, u16 mapSection, u32 battleType, int winFlag) {",
+            )
+            + r"""
+int main(void) {
+    SaveData save = {0};
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = TRUE;
+    sSoulLinkState.saveLoaded = TRUE;
+    sSoulLinkState.gameplayActive = TRUE;
+    sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC | SL_CAP_ENCOUNTER_SYNC | SL_CAP_PARTY_SYNC;
+    sSoulLinkState.save.localTrainerId = 100u;   /* Leader */
+    sSoulLinkState.save.partnerTrainerId = 200u; /* Follower */
+    sSoulLinkState.localRuleFlags = SL_RULE_LINKED_ENCOUNTERS;
+    sSoulLinkState.save.effectiveRuleFlags = SL_RULE_LINKED_ENCOUNTERS;
+
+    /* 1. Starters (non-wild, localEncounters stays UNVISITED) pair normally! */
+    {
+        Pokemon p = {0};
+        SoulLinkMonRecord lm = {0}, pm = {0};
+        p.box.personality = 0x101u; p.box.otId = 100u; p.box.species = 152u; p.box.level = 5u;
+        p.hp = 20u; p.maxHp = 20u;
+        Party_AddMon(&save.party, &p);
+        lm.personality = 0x101u; lm.otId = 100u; lm.species = 152u; lm.metLocation = MAPSEC_NEW_BARK_TOWN;
+        lm.hp = 20u; lm.maxHp = 20u; lm.level = 5u; lm.location = SL_LOC_PARTY;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &lm);
+
+        pm.personality = 0x201u; pm.otId = 200u; pm.species = 155u; pm.metLocation = MAPSEC_NEW_BARK_TOWN;
+        pm.hp = 20u; pm.maxHp = 20u; pm.level = 5u; pm.location = SL_LOC_PARTY;
+        SoulLink_UpsertMon(sSoulLinkState.save.partnerMons, &sSoulLinkState.save.partnerMonCount, &pm);
+
+        SoulLink_EvaluateLinks();
+        assert(sSoulLinkState.save.pairCount == 1u);
+        assert(sSoulLinkState.save.pairs[0].localPersonality == 0x101u);
+        assert(sSoulLinkState.save.pairs[0].partnerPersonality == 0x201u);
+    }
+
+    /* 2. Local catches on Route 29; partner catches on Route 30 -> must NOT cross-pair! */
+    {
+        Pokemon p = {0};
+        SoulLinkMonRecord lm = {0}, pm = {0};
+        p.box.personality = 0x129u; p.box.otId = 100u; p.box.species = 16u; p.box.level = 3u;
+        p.hp = 15u; p.maxHp = 15u;
+        Party_AddMon(&save.party, &p);
+        lm.personality = 0x129u; lm.otId = 100u; lm.species = 16u; lm.metLocation = MAPSEC_ROUTE_29;
+        lm.hp = 15u; lm.maxHp = 15u; lm.level = 3u; lm.location = SL_LOC_PARTY;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &lm);
+        SoulLink_OnWildBattleResult(&save, MAPSEC_ROUTE_29, BATTLE_TYPE_NONE, BATTLE_OUTCOME_MON_CAUGHT);
+        assert(SoulLink_GetEncounterState(sSoulLinkState.save.localEncounters, MAPSEC_ROUTE_29) == SL_ENC_CAUGHT);
+
+        pm.personality = 0x230u; pm.otId = 200u; pm.species = 19u; pm.metLocation = MAPSEC_ROUTE_30;
+        pm.hp = 15u; pm.maxHp = 15u; pm.level = 3u; pm.location = SL_LOC_PARTY;
+        SoulLink_UpsertMon(sSoulLinkState.save.partnerMons, &sSoulLinkState.save.partnerMonCount, &pm);
+        SoulLink_SetEncounterState(sSoulLinkState.save.partnerEncounters, MAPSEC_ROUTE_30, SL_ENC_CAUGHT);
+
+        SoulLink_EvaluateLinks();
+        assert(sSoulLinkState.save.pairCount == 1u); /* Still only starters! */
+    }
+
+    /* 3. Partner fails Route 29 (fled/KO) -> SL_EV_ENCOUNTER_FAILED deletes local Route 29 catch! */
+    {
+        SoulLinkPayloadMonEvent ev = {0};
+        ev.eventSeq = 1u;
+        ev.eventType = SL_EV_ENCOUNTER_FAILED;
+        ev.revision = 10u;
+        ev.mon.metLocation = MAPSEC_ROUTE_29;
+        SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+        assert(SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, MAPSEC_ROUTE_29) == SL_ENC_FAILED);
+        assert((sSoulLinkState.save.localMons[1].flags & SL_MON_FLAG_PENDING_RELEASE) != 0u);
+
+        SoulLink_ProcessPendingActions(&save);
+        assert(Party_GetCount(&save.party) == 1); /* Route 29 Pidgey automatically deleted! */
+        assert(save.party.mons[0].box.personality == 0x101u);
+    }
+
+    /* 4. Local catches on Route 30 -> now both caught Route 30 -> paired! */
+    {
+        Pokemon p = {0};
+        SoulLinkMonRecord lm = {0};
+        p.box.personality = 0x130u; p.box.otId = 100u; p.box.species = 161u; p.box.level = 4u;
+        p.hp = 16u; p.maxHp = 16u;
+        Party_AddMon(&save.party, &p);
+        lm.personality = 0x130u; lm.otId = 100u; lm.species = 161u; lm.metLocation = MAPSEC_ROUTE_30;
+        lm.hp = 16u; lm.maxHp = 16u; lm.level = 4u; lm.location = SL_LOC_PARTY;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &lm);
+        SoulLink_OnWildBattleResult(&save, MAPSEC_ROUTE_30, BATTLE_TYPE_NONE, BATTLE_OUTCOME_MON_CAUGHT);
+
+        assert(sSoulLinkState.save.pairCount == 2u);
+        assert(sSoulLinkState.save.pairs[1].localPersonality == 0x130u);
+        assert(sSoulLinkState.save.pairs[1].partnerPersonality == 0x230u);
+    }
+
+    /* 5. Extra catch on Route 30 with delete_extra_route_catches = OFF -> pairs via queue! */
+    {
+        SoulLinkMonRecord lm = {0}, pm = {0};
+        lm.personality = 0x131u; lm.otId = 100u; lm.species = 163u; lm.metLocation = MAPSEC_ROUTE_30;
+        lm.hp = 18u; lm.maxHp = 18u; lm.level = 4u; lm.location = SL_LOC_PC_BOX;
+        lm.flags = SL_MON_FLAG_EXTRA_ROUTE_CATCH;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &lm);
+
+        pm.personality = 0x231u; pm.otId = 200u; pm.species = 165u; pm.metLocation = MAPSEC_ROUTE_31;
+        pm.hp = 18u; pm.maxHp = 18u; pm.level = 4u; pm.location = SL_LOC_PC_BOX;
+        pm.flags = SL_MON_FLAG_EXTRA_ROUTE_CATCH;
+        SoulLink_UpsertMon(sSoulLinkState.save.partnerMons, &sSoulLinkState.save.partnerMonCount, &pm);
+
+        SoulLink_EvaluateLinks();
+        assert(sSoulLinkState.save.pairCount == 3u);
+        assert(sSoulLinkState.save.pairs[2].localPersonality == 0x131u);
+        assert(sSoulLinkState.save.pairs[2].partnerPersonality == 0x231u);
+    }
+
+    /* 6. Extra catch on Route 30 with delete_extra_route_catches = ON -> auto-deleted! */
+    {
+        Pokemon p = {0};
+        SoulLinkMonRecord lm = {0};
+        sSoulLinkState.localRuleFlags = SL_RULE_LINKED_ENCOUNTERS | SL_RULE_DELETE_EXTRA;
+        sSoulLinkState.save.effectiveRuleFlags = sSoulLinkState.localRuleFlags;
+
+        p.box.personality = 0x132u; p.box.otId = 100u; p.box.species = 10u; p.box.level = 3u;
+        p.hp = 14u; p.maxHp = 14u;
+        Party_AddMon(&save.party, &p);
+        lm.personality = 0x132u; lm.otId = 100u; lm.species = 10u; lm.metLocation = MAPSEC_ROUTE_30;
+        lm.hp = 14u; lm.maxHp = 14u; lm.level = 3u; lm.location = SL_LOC_PARTY;
+        lm.flags = SL_MON_FLAG_EXTRA_ROUTE_CATCH;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &lm);
+
+        SoulLink_EvaluateLinks();
+        SoulLink_ProcessPendingActions(&save);
+        assert(Party_GetCount(&save.party) == 2); /* 0x132u deleted! */
+    }
+    return 0;
+}
+"""
+        )
+        _compile_and_run(code, "linked_encounters")
+
+    def test_linked_party_sync_withdraw_deposit_and_full_party_swap(self) -> None:
+        code = (
+            self._linking_and_actions_harness()
+            + r"""
+int main(void) {
+    SaveData save = {0};
+    u32 i;
+    SoulLinkSave_Init(&sSoulLinkState.save);
+    sSoulLinkState.initialized = TRUE;
+    sSoulLinkState.saveLoaded = TRUE;
+    sSoulLinkState.gameplayActive = TRUE;
+    sSoulLinkState.partnerOnline = TRUE;
+    sSoulLinkState.partnerSnapshotCommitted = TRUE;
+    sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC | SL_CAP_PARTY_SYNC;
+    sSoulLinkState.save.localTrainerId = 200u;   /* Follower */
+    sSoulLinkState.save.partnerTrainerId = 100u; /* Leader */
+    sSoulLinkState.localRuleFlags = SL_RULE_LINKED_PARTY;
+    sSoulLinkState.save.effectiveRuleFlags = SL_RULE_LINKED_PARTY;
+
+    /* Put 7 linked pairs: linkId 1..6 in Party, linkId 7 in PC Box 0 slot 0 */
+    for (i = 0u; i < 7u; i++) {
+        SoulLinkPair *pair = &sSoulLinkState.save.pairs[sSoulLinkState.save.pairCount++];
+        SoulLinkMonRecord rec = {0};
+        pair->localPersonality = 0x500u + i;
+        pair->localOtId = 200u;
+        pair->partnerPersonality = 0x600u + i;
+        pair->partnerOtId = 100u;
+        pair->linkId = (u16)(i + 1u);
+        pair->state = SL_PAIR_ACTIVE;
+
+        rec.personality = pair->localPersonality;
+        rec.otId = 200u;
+        rec.species = (u16)(10u + i);
+        rec.hp = 20u; rec.maxHp = 20u; rec.level = 10u;
+
+        if (i < 6u) {
+            Pokemon p = {0};
+            p.box.personality = rec.personality; p.box.otId = 200u; p.box.species = rec.species; p.box.level = 10u;
+            p.hp = 20u; p.maxHp = 20u;
+            Party_AddMon(&save.party, &p);
+            rec.location = SL_LOC_PARTY;
+            rec.slotIdx = (u8)i;
+        } else {
+            BoxPokemon bp = {0};
+            bp.personality = rec.personality; bp.otId = 200u; bp.species = rec.species; bp.level = 10u;
+            PCStorage_PlaceMonInBoxByIndexPair(&save.pc, 0u, 0u, &bp);
+            rec.location = SL_LOC_PC_BOX;
+            rec.boxIdx = 0u;
+            rec.slotIdx = 0u;
+        }
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &rec);
+    }
+    assert(Party_GetCount(&save.party) == 6);
+
+    /* 1. Partner swaps linkId 6 out for linkId 7 in a full 6/6 party! */
+    {
+        SoulLinkPayloadPartySync pkt = {0};
+        pkt.partySyncRevision = 1u;
+        pkt.originTrainerId = 100u;
+        pkt.activeLinkCount = 6u;
+        pkt.activeLinkIds[0] = 1u;
+        pkt.activeLinkIds[1] = 2u;
+        pkt.activeLinkIds[2] = 3u;
+        pkt.activeLinkIds[3] = 4u;
+        pkt.activeLinkIds[4] = 5u;
+        pkt.activeLinkIds[5] = 7u;
+        SoulLink_HandlePartySync((const u8 *)&pkt, sizeof(pkt));
+        SoulLink_ProcessPendingActions(&save);
+
+        assert(Party_GetCount(&save.party) == 6);
+        assert(SoulLink_FindLocalMonInParty(&save.party, 0x506u, 200u, NULL)); /* linkId 7 in Party */
+        assert(!SoulLink_FindLocalMonInParty(&save.party, 0x505u, 200u, NULL)); /* linkId 6 moved to PC */
+        assert(SoulLink_FindLocalMonInPC(&save.pc, 0x505u, 200u, NULL, NULL));
+        assert(!sSoulLinkState.desiredPartyApplyPending);
+    }
+
+    /* 2. Partner deposits linkIds 2..5 and 7, leaving only linkId 1 in Party */
+    {
+        SoulLinkPayloadPartySync pkt = {0};
+        pkt.partySyncRevision = 2u;
+        pkt.originTrainerId = 100u;
+        pkt.activeLinkCount = 1u;
+        pkt.activeLinkIds[0] = 1u;
+        SoulLink_HandlePartySync((const u8 *)&pkt, sizeof(pkt));
+        SoulLink_ProcessPendingActions(&save);
+
+        assert(Party_GetCount(&save.party) == 1);
+        assert(save.party.mons[0].box.personality == 0x500u);
+    }
+
+    /* 3. Partner withdraws linkId 6 from PC -> Follower automatically withdraws linkId 6! */
+    {
+        SoulLinkPayloadPartySync pkt = {0};
+        pkt.partySyncRevision = 3u;
+        pkt.originTrainerId = 100u;
+        pkt.activeLinkCount = 2u;
+        pkt.activeLinkIds[0] = 1u;
+        pkt.activeLinkIds[1] = 6u;
+        SoulLink_HandlePartySync((const u8 *)&pkt, sizeof(pkt));
+        SoulLink_ProcessPendingActions(&save);
+
+        assert(Party_GetCount(&save.party) == 2);
+        assert(SoulLink_FindLocalMonInParty(&save.party, 0x505u, 200u, NULL));
+        assert(!SoulLink_FindLocalMonInPC(&save.pc, 0x505u, 200u, NULL, NULL));
+    }
+
+    /* 4. Empty activeLinkCount must NEVER leave Party with 0 Pokemon! */
+    {
+        SoulLinkPayloadPartySync pkt = {0};
+        pkt.partySyncRevision = 4u;
+        pkt.originTrainerId = 100u;
+        pkt.activeLinkCount = 0u;
+        SoulLink_HandlePartySync((const u8 *)&pkt, sizeof(pkt));
+        SoulLink_ProcessPendingActions(&save);
+
+        assert(Party_GetCount(&save.party) == 1);
+    }
+    return 0;
+}
+"""
+        )
+        _compile_and_run(code, "linked_party_sync")

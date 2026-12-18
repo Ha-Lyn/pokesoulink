@@ -41,6 +41,9 @@ try:
         RelayStatusPayload,
         SL_BRIDGE_FLAG_PARTNER_ONLINE,
         SL_BRIDGE_FLAG_RELAY_CONNECTED,
+        SL_BRIDGE_FLAG_RULE_DELETE_EXTRA,
+        SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS,
+        SL_BRIDGE_FLAG_RULE_LINKED_PARTY,
         SL_LINK_SYNC_FLAG_LAST_CHUNK,
         SL_MAILBOX_HEADER_SIZE,
         SL_MAILBOX_RING_SIZE,
@@ -92,6 +95,9 @@ except ImportError:
         RelayStatusPayload,
         SL_BRIDGE_FLAG_PARTNER_ONLINE,
         SL_BRIDGE_FLAG_RELAY_CONNECTED,
+        SL_BRIDGE_FLAG_RULE_DELETE_EXTRA,
+        SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS,
+        SL_BRIDGE_FLAG_RULE_LINKED_PARTY,
         SL_LINK_SYNC_FLAG_LAST_CHUNK,
         SL_MAILBOX_HEADER_SIZE,
         SL_MAILBOX_RING_SIZE,
@@ -733,6 +739,9 @@ class SoulLinkBridge:
         rx_stall_timeout: float = DEFAULT_RX_STALL_TIMEOUT,
         send_timeout: float = DEFAULT_SEND_TIMEOUT,
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
+        linked_encounters: bool = False,
+        delete_extra_route_catches: bool = False,
+        linked_party: bool = False,
     ) -> None:
         self.backend = backend
         self.relay_host = relay_host
@@ -748,6 +757,9 @@ class SoulLinkBridge:
         self.rx_stall_timeout = max(0.05, float(rx_stall_timeout))
         self.send_timeout = max(0.05, float(send_timeout))
         self.close_timeout = max(0.05, float(close_timeout))
+        self.linked_encounters = bool(linked_encounters)
+        self.delete_extra_route_catches = bool(delete_extra_route_catches)
+        self.linked_party = bool(linked_party)
 
         self._running = False
         self._stop_event = asyncio.Event()
@@ -801,6 +813,12 @@ class SoulLinkBridge:
             flags |= SL_BRIDGE_FLAG_RELAY_CONNECTED
         if self._partner_online:
             flags |= SL_BRIDGE_FLAG_PARTNER_ONLINE
+        if self.linked_encounters:
+            flags |= SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS
+        if self.delete_extra_route_catches:
+            flags |= SL_BRIDGE_FLAG_RULE_DELETE_EXTRA
+        if self.linked_party:
+            flags |= SL_BRIDGE_FLAG_RULE_LINKED_PARTY
         return flags
 
     def _sync_bridge_flags(self) -> None:
@@ -1501,6 +1519,24 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Optional path to write a live JSON mirror of local/partner state",
     )
     parser.add_argument(
+        "--linked-encounters",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Link first wild encounter per route/location (deletes partner catch on fail)",
+    )
+    parser.add_argument(
+        "--delete-extra-route-catches",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Automatically delete extra catches on an already-used route when --linked-encounters is enabled",
+    )
+    parser.add_argument(
+        "--linked-party",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Keep linked Pokemon pairs synchronized in both players' parties",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -1516,6 +1552,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         parser.error(f"Invalid config: {exc}")
 
     bridge_cfg = loaded.bridge
+    rules_cfg = loaded.rules
     args.config = str(loaded.source_path) if loaded.source_path is not None else None
     args.relay = args.relay if args.relay is not None else bridge_cfg.relay
     args.room = args.room if args.room is not None else bridge_cfg.room
@@ -1535,6 +1572,19 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     args.rx_stall_timeout = bridge_cfg.rx_stall_timeout
     args.send_timeout = bridge_cfg.send_timeout
     args.close_timeout = bridge_cfg.close_timeout
+    args.linked_encounters = (
+        args.linked_encounters
+        if args.linked_encounters is not None
+        else rules_cfg.linked_encounters
+    )
+    args.delete_extra_route_catches = (
+        args.delete_extra_route_catches
+        if args.delete_extra_route_catches is not None
+        else rules_cfg.delete_extra_route_catches
+    )
+    args.linked_party = (
+        args.linked_party if args.linked_party is not None else rules_cfg.linked_party
+    )
 
     if args.room is not None:
         try:
@@ -1571,6 +1621,9 @@ async def _run_cli(args: argparse.Namespace) -> None:
         rx_stall_timeout=args.rx_stall_timeout,
         send_timeout=args.send_timeout,
         close_timeout=args.close_timeout,
+        linked_encounters=args.linked_encounters,
+        delete_extra_route_catches=args.delete_extra_route_catches,
+        linked_party=args.linked_party,
     )
     await bridge.start()
 

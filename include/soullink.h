@@ -21,8 +21,14 @@
 
 #define SOULLINK_SAVE_MAGIC          0x534C5356u // "SLSV"
 #define SOULLINK_SAVE_VERSION_V1     1u
-#define SOULLINK_SAVE_VERSION        2u
+#define SOULLINK_SAVE_VERSION_V2     2u
+#define SOULLINK_SAVE_VERSION        3u
 #define SOULLINK_SAVE_V1_SIZE        0x26D0u
+#define SOULLINK_SAVE_V2_SIZE        0x2D18u
+
+#define SOULLINK_ENCOUNTER_MAPSEC_BASE  126u // MAPSEC_NEW_BARK_TOWN
+#define SOULLINK_ENCOUNTER_MAPSEC_COUNT 109u // MAPSEC_NEW_BARK_TOWN..MAPSEC_CLIFF_EDGE_GATE
+#define SOULLINK_ENCOUNTER_BYTES        32u  // 128 slots * 2 bits
 
 #define SL_SAVE_FLAG_PARTNER_REWIND_PENDING 0x0001u
 #define SL_SAVE_FLAG_INITIAL_LINK_DONE      0x0002u
@@ -36,7 +42,9 @@ enum SoulLinkPacketType {
     SL_PKT_ACK            = 5,
     SL_PKT_HEARTBEAT      = 6,
     SL_PKT_RELAY_STATUS   = 7,
-    SL_PKT_LINK_SYNC      = 8
+    SL_PKT_LINK_SYNC      = 8,
+    SL_PKT_ENCOUNTER_SYNC = 9,
+    SL_PKT_PARTY_SYNC     = 10
 };
 
 #define SL_PKT_FLAG_NEEDS_ACK          0x01u
@@ -44,6 +52,12 @@ enum SoulLinkPacketType {
 #define SL_LINK_SYNC_FLAG_LAST_CHUNK   0x01u
 #define SL_LINK_SYNC_FLAG_INITIAL_LINK 0x02u
 #define SL_CAP_LINK_SYNC               0x0001u
+#define SL_CAP_ENCOUNTER_SYNC          0x0002u
+#define SL_CAP_PARTY_SYNC              0x0004u
+
+#define SL_RULE_LINKED_ENCOUNTERS      0x0001u
+#define SL_RULE_DELETE_EXTRA           0x0002u
+#define SL_RULE_LINKED_PARTY           0x0004u
 
 typedef struct SoulLinkPacketHeader {
     /* 0x00 */ u16 magic;
@@ -63,13 +77,20 @@ enum SoulLinkMonLocation {
 };
 
 enum SoulLinkMonEventType {
-    SL_EV_CAUGHT    = 1,
-    SL_EV_FAINTED   = 2,
-    SL_EV_BOXED     = 3,
-    SL_EV_WITHDRAWN = 4,
-    SL_EV_RELEASED  = 5,
-    SL_EV_EVOLVED   = 6,
-    SL_EV_UPDATED   = 7
+    SL_EV_CAUGHT           = 1,
+    SL_EV_FAINTED          = 2,
+    SL_EV_BOXED            = 3,
+    SL_EV_WITHDRAWN        = 4,
+    SL_EV_RELEASED         = 5,
+    SL_EV_EVOLVED          = 6,
+    SL_EV_UPDATED          = 7,
+    SL_EV_ENCOUNTER_FAILED = 8
+};
+
+enum SoulLinkEncounterState {
+    SL_ENC_UNVISITED = 0,
+    SL_ENC_CAUGHT    = 1,
+    SL_ENC_FAILED    = 2
 };
 
 #define SL_MON_FLAG_FORM_MASK    0x001Fu
@@ -83,7 +104,8 @@ enum SoulLinkMonEventType {
 // Set only when the mon's HP reached 0 in this game (a real faint). A death
 // copied from the partner's linked mon never sets it, so a leader rewind can
 // cancel an abandoned linked death without erasing a real local faint.
-#define SL_MON_FLAG_LOCAL_FAINT     0x1000u
+#define SL_MON_FLAG_LOCAL_FAINT       0x1000u
+#define SL_MON_FLAG_EXTRA_ROUTE_CATCH 0x2000u
 
 enum SoulLinkPairState {
     SL_PAIR_NONE           = 0,
@@ -182,8 +204,23 @@ typedef struct SoulLinkPayloadLinkSyncHeader {
     /* 0x0A */ u16 startIndex;
     /* 0x0C */ u8  count;
     /* 0x0D */ u8  flags;
-    /* 0x0E */ u16 pad;
+    /* 0x0E */ u16 ruleFlags;
 } SoulLinkPayloadLinkSyncHeader; // 16 bytes
+
+typedef struct SoulLinkPayloadEncounterSync {
+    /* 0x00 */ u32 encounterRevision;
+    /* 0x04 */ u16 ruleFlags;
+    /* 0x06 */ u16 pad;
+    /* 0x08 */ u8  encounters[SOULLINK_ENCOUNTER_BYTES];
+} SoulLinkPayloadEncounterSync; // 40 bytes
+
+typedef struct SoulLinkPayloadPartySync {
+    /* 0x00 */ u32 partySyncRevision;
+    /* 0x04 */ u32 originTrainerId;
+    /* 0x08 */ u8  activeLinkCount;
+    /* 0x09 */ u8  pad[3];
+    /* 0x0C */ u16 activeLinkIds[PARTY_SIZE];
+} SoulLinkPayloadPartySync; // 24 bytes
 
 typedef struct SoulLinkSaveData {
     /* 0x0000 */ u32  magic;
@@ -213,7 +250,13 @@ typedef struct SoulLinkSaveData {
     /* 0x26D2 */ u16  nextLinkId;
     /* 0x26D4 */ u32  linkRevision;
     /* 0x26D8 */ SoulLinkPair pairs[SOULLINK_MAX_PAIRS];
-} SoulLinkSaveData; // 0x2D18 (11544) bytes <= 0x2F00
+    /* 0x2D18 */ u32  encounterRevision;
+    /* 0x2D1C */ u32  partySyncRevision;
+    /* 0x2D20 */ u16  effectiveRuleFlags;
+    /* 0x2D22 */ u16  reservedV3;
+    /* 0x2D24 */ u8   localEncounters[SOULLINK_ENCOUNTER_BYTES];
+    /* 0x2D44 */ u8   partnerEncounters[SOULLINK_ENCOUNTER_BYTES];
+} SoulLinkSaveData; // 0x2D64 (11620) bytes <= 0x2F00
 
 u32 SoulLinkSave_sizeof(void);
 void SoulLinkSave_Init(SoulLinkSaveData *data);
@@ -232,6 +275,7 @@ void SoulLink_OnMonReleased(SaveData *saveData, BoxPokemon *boxMon);
 void SoulLink_OnMonMovedPC(SaveData *saveData, BoxPokemon *boxMon, BOOL toParty, u8 boxIdx, u8 slotIdx);
 void SoulLink_SetBattleActive(BOOL active);
 void SoulLink_OnBattleEnded(SaveData *saveData);
+void SoulLink_OnWildBattleResult(SaveData *saveData, u16 mapSection, u32 battleType, int winFlag);
 void SoulLink_SetPCBoxActive(BOOL active);
 
 const SoulLinkSaveData *SoulLink_GetSaveData(void);

@@ -96,9 +96,17 @@ class BridgeConfig:
 
 
 @dataclass
+class RulesConfig:
+    linked_encounters: bool = False
+    delete_extra_route_catches: bool = False
+    linked_party: bool = False
+
+
+@dataclass
 class SoulLinkConfig:
     relay: RelayConfig = field(default_factory=RelayConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
+    rules: RulesConfig = field(default_factory=RulesConfig)
     source_path: Optional[Path] = None
 
 
@@ -404,6 +412,30 @@ def _parse_process_list(value: Any, key: str) -> str:
     raise ConfigError(f"'{key}' must be a string or list of strings, got {type(value).__name__}")
 
 
+def _parse_rules_section(raw: Mapping[str, Any]) -> RulesConfig:
+    _check_allowed_keys(
+        raw,
+        frozenset(
+            {
+                "linked_encounters",
+                "delete_extra_route_catches",
+                "linked_party",
+            }
+        ),
+        "rules",
+    )
+    cfg = RulesConfig()
+    if "linked_encounters" in raw:
+        cfg.linked_encounters = _expect_bool(raw["linked_encounters"], "rules.linked_encounters")
+    if "delete_extra_route_catches" in raw:
+        cfg.delete_extra_route_catches = _expect_bool(
+            raw["delete_extra_route_catches"], "rules.delete_extra_route_catches"
+        )
+    if "linked_party" in raw:
+        cfg.linked_party = _expect_bool(raw["linked_party"], "rules.linked_party")
+    return cfg
+
+
 def parse_config_dict(
     data: Mapping[str, Any],
     *,
@@ -415,17 +447,25 @@ def parse_config_dict(
     if not isinstance(data, Mapping):
         raise ConfigError("TOML root must be a table")
     if section is None:
-        _check_allowed_keys(data, frozenset({"relay", "bridge"}), "root")
+        _check_allowed_keys(data, frozenset({"relay", "bridge", "rules"}), "root")
 
     relay_cfg = RelayConfig()
     bridge_cfg = BridgeConfig()
+    rules_cfg = RulesConfig()
 
     if section in (None, "relay") and "relay" in data:
         relay_cfg = _parse_relay_section(_require_table(data["relay"], "relay"))
     if section in (None, "bridge") and "bridge" in data:
         bridge_cfg = _parse_bridge_section(_require_table(data["bridge"], "bridge"))
+    if section in (None, "bridge") and "rules" in data:
+        rules_cfg = _parse_rules_section(_require_table(data["rules"], "rules"))
 
-    return SoulLinkConfig(relay=relay_cfg, bridge=bridge_cfg, source_path=source_path)
+    return SoulLinkConfig(
+        relay=relay_cfg,
+        bridge=bridge_cfg,
+        rules=rules_cfg,
+        source_path=source_path,
+    )
 
 
 def default_config_search_paths() -> list[Path]:

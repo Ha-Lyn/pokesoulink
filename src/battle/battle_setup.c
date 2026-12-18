@@ -434,6 +434,7 @@ void BattleSetup_CopyResultsToSaveData(BattleSetup *setup, FieldSystem *fieldSys
     FieldSystem_DepositBattleMoneyToMomsSavings(fieldSystem, profile, setup->profile[BATTLER_PLAYER]);
     PlayerProfile_Copy(setup->profile[BATTLER_PLAYER], profile);
     Party_Copy(setup->party[BATTLER_PLAYER], party);
+    SoulLink_OnWildBattleResult(fieldSystem->saveData, (u16)setup->mapSection, setup->battleType, setup->winFlag);
     SoulLink_OnBattleEnded(fieldSystem->saveData);
     Save_Bag_Copy(setup->bag, bag);
     Pokedex_Copy(setup->pokedex, pokedex);
