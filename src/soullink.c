@@ -1746,12 +1746,18 @@ static void SoulLink_HandleLinkSync(const u8 *payload, u16 payloadLen) {
             MI_CpuClear8(rewindCanceledDeath, sizeof(rewindCanceledDeath));
             if (linkRewindPending) {
                 u16 m;
-                // The leader rewound, so every unexecuted partner-linked death came from the
-                // abandoned link history. Cancel them all here; the replacement pairs below mark
-                // again the ones the new history still calls for. A real local faint
+                // The leader rewound, so unexecuted partner-linked deaths and leader-issued
+                // releases came from the abandoned link history. Cancel them here; the replacement
+                // entries below re-mark any that the new history still calls for. A real local faint
                 // (SL_MON_FLAG_LOCAL_FAINT) happened in this game and is kept.
+                sSoulLinkState.pendingExcessCount = 0u;
                 for (m = 0u; m < sSoulLinkState.save.localMonCount; m++) {
                     SoulLinkMonRecord *lm = &sSoulLinkState.save.localMons[m];
+                    if ((lm->flags & SL_MON_FLAG_PENDING_RELEASE) != 0u
+                        && ((lm->flags & SL_MON_FLAG_EXTRA_ROUTE_CATCH) == 0u
+                            || !SoulLink_IsDeleteExtraRouteCatchesEnabled())) {
+                        lm->flags &= (u16)~SL_MON_FLAG_PENDING_RELEASE;
+                    }
                     if ((lm->flags & SL_MON_FLAG_PENDING_DEATH) == 0u) {
                         continue;
                     }
@@ -2194,6 +2200,15 @@ static void SoulLink_HandleEncounterSync(const u8 *payload, u16 payloadLen) {
                 && (lm->flags & SL_MON_FLAG_EXTRA_ROUTE_CATCH) == 0u
                 && SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, lm->metLocation) != SL_ENC_FAILED) {
                 lm->flags &= (u16)~SL_MON_FLAG_PENDING_RELEASE;
+            }
+        }
+        for (m = 0u; m < sSoulLinkState.save.partnerMonCount; m++) {
+            SoulLinkMonRecord *pm = &sSoulLinkState.save.partnerMons[m];
+            if ((pm->flags & SL_MON_FLAG_PENDING_RELEASE) != 0u
+                && (pm->flags & SL_MON_FLAG_WILD_ENCOUNTER) != 0u
+                && (pm->flags & SL_MON_FLAG_EXTRA_ROUTE_CATCH) == 0u
+                && SoulLink_GetEncounterState(sSoulLinkState.save.localEncounters, pm->metLocation) != SL_ENC_FAILED) {
+                pm->flags &= (u16)~SL_MON_FLAG_PENDING_RELEASE;
             }
         }
     } else {
