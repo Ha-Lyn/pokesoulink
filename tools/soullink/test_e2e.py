@@ -4762,6 +4762,127 @@ dofile(script_path)
             rom_a.close()
             rom_b.close()
 
+    async def test_issue19_reset_during_tx_copy_aborts_before_send(self) -> None:
+        """Issue #19: ROM reset occurring during TX frame copy aborts before TCP send and preserves txReadIdx=0."""
+        rom = SimulatedRomInstance(
+            mailbox_path=self.tmp / "issue19_copy_mb.bin",
+            save_path=self.tmp / "issue19_copy_save.json",
+            trainer_id=0x19000001,
+            trainer_name="GOLD",
+            room_code="issue19-copy",
+        )
+        backend = MmapFileBackend(self.tmp / "issue19_copy_mb.bin")
+        self.addCleanup(backend.detach)
+        bridge = SoulLinkBridge(
+            backend=backend,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="issue19-copy",
+        )
+        try:
+            self.assertTrue(backend.attach())
+            bridge._on_attach()
+            bridge._relay_connected = True
+            rom._send_handshake()
+            self.assertGreater(backend.read_u32(SL_MB_OFF_TX_WRITE_IDX), 0)
+
+            orig_read_tx = backend.read_tx_bytes
+            read_calls = 0
+
+            def _read_tx_with_reset(read_idx: int, count: int, ring_size: int = SL_MAILBOX_RING_SIZE) -> bytes:
+                nonlocal read_calls
+                data = orig_read_tx(read_idx, count, ring_size)
+                read_calls += 1
+                # Trigger ROM reset right after full frame is copied, BEFORE TCP send
+                if read_calls == 2:
+                    rom.soft_reset(preserve_bridge_fields=False)
+                return data
+
+            sent_frames: list[bytes] = []
+
+            async def _record_send(frame: bytes) -> bool:
+                sent_frames.append(frame)
+                return True
+
+            backend.read_tx_bytes = _read_tx_with_reset  # type: ignore[method-assign]
+            bridge._send_tcp_frame = _record_send  # type: ignore[method-assign]
+
+            forwarded = await bridge._drain_tx_from_mailbox()
+            self.assertEqual(forwarded, 0)
+            self.assertEqual(sent_frames, [])
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_READ_IDX), 0)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_SESSION_GEN), 2)
+        finally:
+            backend.detach()
+            rom.close()
+
+    async def test_issue19_tx_ring_wrap_to_zero_commits_normally(self) -> None:
+        """Issue #19: normal TX ring wrap where txWriteIdx lands on 0 must NOT be treated as a ROM reset."""
+        rom = SimulatedRomInstance(
+            mailbox_path=self.tmp / "issue19_wrap_mb.bin",
+            save_path=self.tmp / "issue19_wrap_save.json",
+            trainer_id=0x19000002,
+            trainer_name="GOLD",
+            room_code="issue19-wrap",
+        )
+        backend = MmapFileBackend(self.tmp / "issue19_wrap_mb.bin")
+        self.addCleanup(backend.detach)
+        bridge = SoulLinkBridge(
+            backend=backend,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="issue19-wrap",
+        )
+        try:
+            self.assertTrue(backend.attach())
+            bridge._on_attach()
+            bridge._relay_connected = True
+
+            # Build a 56-byte HANDSHAKE frame (8-byte header + 48-byte payload) and position
+            # the TX ring at (4096 - 56) so writing a second frame wraps txWriteIdx exactly to 0!
+            frame1 = pack_packet(
+                HandshakePayload(trainer_id=rom.trainer_id, local_revision=1, room_code="issue19-wrap"),
+                pkt_type=SL_PKT_HANDSHAKE,
+                seq=1,
+            )
+            frame_len = len(frame1)
+            start_idx = SL_MAILBOX_RING_SIZE - (2 * frame_len)
+            mid_idx = SL_MAILBOX_RING_SIZE - frame_len
+
+            # Put frame1 at [start_idx .. mid_idx)
+            backend.write_bytes(SL_MAILBOX_TX_OFFSET + start_idx, frame1)
+            backend.write_u32(SL_MB_OFF_TX_READ_IDX, start_idx)
+            backend.write_u32(SL_MB_OFF_TX_WRITE_IDX, mid_idx)
+
+            sent_frames: list[bytes] = []
+
+            async def _send_and_wrap(frame: bytes) -> bool:
+                sent_frames.append(frame)
+                # While frame1 is in flight, ROM writes frame2 at [mid_idx .. 4096),
+                # wrapping txWriteIdx cleanly from mid_idx -> 0!
+                if len(sent_frames) == 1:
+                    backend.write_bytes(SL_MAILBOX_TX_OFFSET + mid_idx, frame1)
+                    backend.write_u32(SL_MB_OFF_TX_WRITE_IDX, 0)
+                return True
+
+            bridge._send_tcp_frame = _send_and_wrap  # type: ignore[method-assign]
+
+            forwarded = await bridge._drain_tx_from_mailbox()
+            self.assertEqual(forwarded, 1)
+            self.assertEqual(len(sent_frames), 1)
+            # txReadIdx MUST advance to mid_idx (NOT stay stuck at start_idx!)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_READ_IDX), mid_idx)
+
+            # Second drain forwards frame2 and advances txReadIdx to 0 (matching txWriteIdx=0)
+            forwarded2 = await bridge._drain_tx_from_mailbox()
+            self.assertEqual(forwarded2, 1)
+            self.assertEqual(len(sent_frames), 2)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_READ_IDX), 0)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_WRITE_IDX), 0)
+        finally:
+            backend.detach()
+            rom.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

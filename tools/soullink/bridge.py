@@ -1007,11 +1007,36 @@ class SoulLinkBridge:
                         pass
                 return False
 
+    def _sample_rom_session(self) -> tuple[int, int, int]:
+        """Read `(sessionGen, bridgeAckGen, romHeartbeat)` from the attached mailbox."""
+        return (
+            self.backend.read_u32(SL_MB_OFF_SESSION_GEN),
+            self.backend.read_u32(SL_MB_OFF_BRIDGE_ACK_GEN),
+            self.backend.read_u32(SL_MB_OFF_ROM_HEARTBEAT),
+        )
+
+    def _check_rom_session(self, gen_before: int, hb_before: int) -> Optional[int]:
+        """Return updated heartbeat if the ROM session is unchanged, else None."""
+        if not self.backend.is_attached:
+            return None
+        gen_after, ack_gen_after, hb_after = self._sample_rom_session()
+        if gen_after != gen_before:
+            return None
+        if gen_before != 0 and ack_gen_after != gen_before:
+            return None
+        if self._heartbeat_regressed(hb_before, hb_after):
+            return None
+        return hb_after
+
     async def _drain_tx_from_mailbox(self, ring_size: int = SL_MAILBOX_RING_SIZE) -> int:
         """Read complete frames from `mailbox.txBuf` and forward over TCP."""
         if not self.backend.is_attached:
             return 0
         if not self._relay_connected and self._awaiting_room_handshake is None:
+            return 0
+
+        gen_before, ack_gen_before, hb_before = self._sample_rom_session()
+        if gen_before != 0 and ack_gen_before != gen_before:
             return 0
 
         tx_write = self.backend.read_u32(SL_MB_OFF_TX_WRITE_IDX)
@@ -1026,6 +1051,16 @@ class SoulLinkBridge:
             try:
                 header = SoulLinkPacketHeader.unpack(hdr_bytes)
             except ProtocolError:
+                hb_now = self._check_rom_session(gen_before, hb_before)
+                if hb_now is None:
+                    logger.info(
+                        "ROM reset detected while resyncing TX header (gen=%d, hb=%d); "
+                        "skipping stale txReadIdx commit",
+                        gen_before,
+                        hb_before,
+                    )
+                    break
+                hb_before = hb_now
                 # Resynchronize one byte forward if ring stream was corrupted.
                 tx_read = advance_ring_idx(tx_read, 1, peer_idx=tx_write, ring_size=ring_size)
                 self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, tx_read)
@@ -1038,6 +1073,17 @@ class SoulLinkBridge:
                 break
 
             frame = self.backend.read_tx_bytes(tx_read, frame_len, ring_size)
+
+            hb_mid = self._check_rom_session(gen_before, hb_before)
+            if hb_mid is None:
+                logger.info(
+                    "ROM reset detected while reading TX frame (gen=%d, hb=%d); "
+                    "aborting drain before send",
+                    gen_before,
+                    hb_before,
+                )
+                break
+            hb_before = hb_mid
 
             # While awaiting the ROM's acknowledgement of a room switch, discard
             # stale pre-switch TX frames (including old-room HANDSHAKE/MON_EVENT)
@@ -1062,6 +1108,10 @@ class SoulLinkBridge:
                         header.seq,
                         fenced_room,
                     )
+                    hb_now = self._check_rom_session(gen_before, hb_before)
+                    if hb_now is None:
+                        break
+                    hb_before = hb_now
                     tx_read = advance_ring_idx(tx_read, frame_len, peer_idx=tx_write, ring_size=ring_size)
                     self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, tx_read)
                     avail -= frame_len
@@ -1086,6 +1136,10 @@ class SoulLinkBridge:
                                 self.room,
                                 self.room,
                             )
+                            hb_now = self._check_rom_session(gen_before, hb_before)
+                            if hb_now is None:
+                                break
+                            hb_before = hb_now
                             self._awaiting_room_handshake = self.room
                             self._rx_pending.clear()
                             self.backend.write_u32(SL_MB_OFF_CONFIRMED_ROOM_TAG, 0)
@@ -1107,37 +1161,21 @@ class SoulLinkBridge:
                 except ProtocolError:
                     pass
 
-            gen_before = self.backend.read_u32(SL_MB_OFF_SESSION_GEN)
-            hb_before = self.backend.read_u32(SL_MB_OFF_ROM_HEARTBEAT)
-
             sent = await self._send_tcp_frame(frame)
             if not sent:
                 # Do not advance txReadIdx so the frame is retried upon reconnect.
                 break
 
-            if not self.backend.is_attached:
-                break
-
-            gen_after = self.backend.read_u32(SL_MB_OFF_SESSION_GEN)
-            hb_after = self.backend.read_u32(SL_MB_OFF_ROM_HEARTBEAT)
-            tx_write_after = self.backend.read_u32(SL_MB_OFF_TX_WRITE_IDX)
-            if (
-                (gen_before != 0 and gen_after != gen_before)
-                or (gen_before == 0 and gen_after != 0)
-                or self._heartbeat_regressed(hb_before, hb_after)
-                or (tx_write_after == 0 and tx_write != 0)
-            ):
+            hb_after = self._check_rom_session(gen_before, hb_before)
+            if hb_after is None:
                 logger.info(
-                    "ROM reset occurred during TCP send (gen %d->%d, hb %d->%d, txWrite %d->%d); "
+                    "ROM reset occurred during TCP send (gen=%d, hb=%d); "
                     "skipping stale txReadIdx commit",
                     gen_before,
-                    gen_after,
                     hb_before,
-                    hb_after,
-                    tx_write,
-                    tx_write_after,
                 )
                 break
+            hb_before = hb_after
 
             if effective_hs_room:
                 self.backend.write_u32(
