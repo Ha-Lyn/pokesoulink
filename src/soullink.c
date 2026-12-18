@@ -1423,9 +1423,9 @@ static void SoulLink_EvaluateLinks(void) {
         BOOL changed = FALSE;
         BOOL deleteExtra = SoulLink_IsDeleteExtraRouteCatchesEnabled();
 
-        // Wait for partner's encounter bitmap on reconnect so route catches aren't mis-paired via queue.
-        if ((sSoulLinkState.partnerCapFlags & SL_CAP_ENCOUNTER_SYNC) != 0u
-            && !sSoulLinkState.partnerEncounterSyncCommitted) {
+        // Wait for partner's encounter bitmap; refuse linked-encounter pairing if partner lacks capability.
+        if ((sSoulLinkState.partnerCapFlags & SL_CAP_ENCOUNTER_SYNC) == 0u
+            || !sSoulLinkState.partnerEncounterSyncCommitted) {
             return;
         }
 
@@ -1564,6 +1564,9 @@ static void SoulLink_EvaluateLinks(void) {
         if (changed) {
             sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
             sSoulLinkState.save.linkRevision++;
+            if (SoulLink_IsLinkedPartyEnabled() && !sSoulLinkState.isApplyingPartySync) {
+                sSoulLinkState.localPartySyncDirty = TRUE;
+            }
             SoulLink_MarkDirty();
             SoulLink_BeginLinkSync();
         }
@@ -1627,6 +1630,9 @@ static void SoulLink_EvaluateLinks(void) {
 
         sSoulLinkState.save.flags |= SL_SAVE_FLAG_INITIAL_LINK_DONE;
         sSoulLinkState.save.linkRevision++;
+        if (SoulLink_IsLinkedPartyEnabled() && !sSoulLinkState.isApplyingPartySync) {
+            sSoulLinkState.localPartySyncDirty = TRUE;
+        }
         SoulLink_MarkDirty();
         SoulLink_BeginLinkSync();
         return;
@@ -1655,6 +1661,9 @@ static void SoulLink_EvaluateLinks(void) {
         }
         if (added) {
             sSoulLinkState.save.linkRevision++;
+            if (SoulLink_IsLinkedPartyEnabled() && !sSoulLinkState.isApplyingPartySync) {
+                sSoulLinkState.localPartySyncDirty = TRUE;
+            }
             SoulLink_MarkDirty();
             SoulLink_BeginLinkSync();
         }
@@ -2173,8 +2182,20 @@ static void SoulLink_HandleEncounterSync(const u8 *payload, u16 payloadLen) {
     rewindPending = (sSoulLinkState.save.flags & SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING) != 0u;
 
     if (rewindPending) {
+        u16 m;
         MI_CpuCopy8(pkt.encounters, sSoulLinkState.save.partnerEncounters, SOULLINK_ENCOUNTER_BYTES);
         sSoulLinkState.save.flags &= (u16)~SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING;
+        // Cancel any deferred wild-encounter release on local catches whose partner route
+        // is no longer FAILED in the replacement history.
+        for (m = 0u; m < sSoulLinkState.save.localMonCount; m++) {
+            SoulLinkMonRecord *lm = &sSoulLinkState.save.localMons[m];
+            if ((lm->flags & SL_MON_FLAG_PENDING_RELEASE) != 0u
+                && (lm->flags & SL_MON_FLAG_WILD_ENCOUNTER) != 0u
+                && (lm->flags & SL_MON_FLAG_EXTRA_ROUTE_CATCH) == 0u
+                && SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, lm->metLocation) != SL_ENC_FAILED) {
+                lm->flags &= (u16)~SL_MON_FLAG_PENDING_RELEASE;
+            }
+        }
     } else {
         for (mapSec = SOULLINK_ENCOUNTER_MAPSEC_BASE;
              mapSec < (SOULLINK_ENCOUNTER_MAPSEC_BASE + SOULLINK_ENCOUNTER_MAPSEC_COUNT);
@@ -3170,6 +3191,8 @@ static BOOL SoulLink_ApplyLinkedPartySync(SaveData *saveData) {
                         } else {
                             unresolved = TRUE;
                         }
+                    } else {
+                        unresolved = TRUE;
                     }
                 }
             }

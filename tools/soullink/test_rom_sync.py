@@ -2330,9 +2330,16 @@ int main(void) {
         assert(Party_GetCount(&save.party) == 3); /* 0x132u deleted; starter, gift, Route 30 remain! */
     }
 
-    /* 7. Encounter rewind flag replaces partner FAILED with UNVISITED even after PARTNER_REWIND_PENDING cleared */
+    /* 7. Encounter rewind flag replaces partner FAILED with UNVISITED AND cancels deferred PENDING_RELEASE */
     {
         SoulLinkPayloadEncounterSync enc = {0};
+        SoulLinkMonRecord deferred = {0};
+        deferred.personality = 0x777u; deferred.otId = 100u; deferred.species = 21u;
+        deferred.metLocation = MAPSEC_ROUTE_29; deferred.hp = 15u; deferred.maxHp = 15u;
+        deferred.level = 4u; deferred.location = SL_LOC_PC_BOX;
+        deferred.flags = SL_MON_FLAG_WILD_ENCOUNTER | SL_MON_FLAG_PENDING_RELEASE;
+        SoulLink_UpsertMon(sSoulLinkState.save.localMons, &sSoulLinkState.save.localMonCount, &deferred);
+
         sSoulLinkState.save.flags |= SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING;
         sSoulLinkState.save.flags &= (u16)~SL_SAVE_FLAG_PARTNER_REWIND_PENDING;
         enc.encounterRevision = 1u;
@@ -2340,6 +2347,23 @@ int main(void) {
         SoulLink_HandleEncounterSync((const u8 *)&enc, sizeof(enc));
         assert((sSoulLinkState.save.flags & SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING) == 0u);
         assert(SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, MAPSEC_ROUTE_29) == SL_ENC_UNVISITED);
+        {
+            int idx = SoulLink_FindMonIndex(sSoulLinkState.save.localMons, sSoulLinkState.save.localMonCount, 0x777u, 100u);
+            assert(idx >= 0);
+            assert((sSoulLinkState.save.localMons[idx].flags & SL_MON_FLAG_PENDING_RELEASE) == 0u);
+        }
+    }
+
+    /* 8. Partner lacking SL_CAP_ENCOUNTER_SYNC must NOT run linked-encounter pairing */
+    {
+        u16 prevPairs = sSoulLinkState.save.pairCount;
+        SoulLinkMonRecord pm = {0};
+        sSoulLinkState.partnerCapFlags = SL_CAP_LINK_SYNC; /* No SL_CAP_ENCOUNTER_SYNC */
+        pm.personality = 0x888u; pm.otId = 200u; pm.species = 25u; pm.metLocation = MAPSEC_ROUTE_29;
+        pm.hp = 15u; pm.maxHp = 15u; pm.level = 4u; pm.location = SL_LOC_PC_BOX;
+        SoulLink_UpsertMon(sSoulLinkState.save.partnerMons, &sSoulLinkState.save.partnerMonCount, &pm);
+        SoulLink_EvaluateLinks();
+        assert(sSoulLinkState.save.pairCount == prevPairs);
     }
     return 0;
 }
@@ -2468,9 +2492,22 @@ int main(void) {
         SoulLink_HandlePartySync((const u8 *)&pkt, sizeof(pkt));
         SoulLink_ProcessPendingActions(&save);
 
-        /* linkId 6 deposited, linkId 1 kept as last usable mon alongside the egg! */
+        /* linkId 6 deposited, linkId 1 kept as last usable mon alongside the egg, and stays pending! */
         assert(Party_GetCount(&save.party) == 2);
         assert(SoulLink_CountUsablePartyMons(&save.party, -1) == 1);
+        assert(sSoulLinkState.desiredPartyApplyPending);
+
+        /* Adding another unpaired usable mon unblocks the deferred deposit of linkId 1! */
+        {
+            Pokemon unlinked = {0};
+            unlinked.box.personality = 0xAAAu; unlinked.box.otId = 200u; unlinked.box.species = 16u; unlinked.box.level = 5u;
+            unlinked.hp = 20u; unlinked.maxHp = 20u;
+            Party_AddMon(&save.party, &unlinked);
+            SoulLink_ProcessPendingActions(&save);
+            assert(!SoulLink_FindLocalMonInParty(&save.party, 0x500u, 200u, NULL));
+            assert(SoulLink_FindLocalMonInPC(&save.pc, 0x500u, 200u, NULL, NULL));
+            assert(!sSoulLinkState.desiredPartyApplyPending);
+        }
     }
 
     /* 5. Unknown linkId in PARTY_SYNC stays pending and does NOT deposit existing mons */
