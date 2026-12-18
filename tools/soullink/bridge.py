@@ -577,6 +577,33 @@ class BridgeStateTracker:
         self._link_leader_tid: int = 0
         self._link_stage: Optional[dict[str, Any]] = None
 
+    @staticmethod
+    def _mon_key(mon: SoulLinkMonRecord) -> str:
+        return f"0x{mon.personality:08X}:0x{mon.ot_id:08X}"
+
+    def set_connection_status(
+        self,
+        relay_connected: bool,
+        partner_online: bool,
+        peer_count: int = 0,
+    ) -> bool:
+        """Update connection status directly (e.g., on silent disconnects) and persist if changed."""
+        new_relay = bool(relay_connected)
+        new_partner = bool(partner_online)
+        new_peers = int(peer_count)
+        if (
+            self.relay_connected == new_relay
+            and self.partner_online == new_partner
+            and self.peer_count == new_peers
+        ):
+            return False
+        self.relay_connected = new_relay
+        self.partner_online = new_partner
+        self.peer_count = new_peers
+        if self.state_file is not None:
+            self.save_json()
+        return True
+
     def reset_link_state(self) -> None:
         """Clear committed and staged link state on a new ROM session or partner change."""
         had_state = bool(self.links or self.link_revision != 0 or self._link_stage is not None or self._link_leader_tid != 0)
@@ -620,7 +647,7 @@ class BridgeStateTracker:
             target["party"] = party_list
             for m in payload.party[: payload.party_count]:
                 if not m.is_empty():
-                    target["roster"][f"0x{m.personality:08X}"] = m.to_dict()
+                    target["roster"][self._mon_key(m)] = m.to_dict()
             changed = True
         elif isinstance(payload, FullSnapshotPayload):
             target["revision"] = max(target["revision"], payload.revision)
@@ -628,16 +655,19 @@ class BridgeStateTracker:
                 target["roster"] = {}
             for m in payload.mons:
                 if not m.is_empty():
-                    target["roster"][f"0x{m.personality:08X}"] = m.to_dict()
+                    target["roster"][self._mon_key(m)] = m.to_dict()
             changed = True
         elif isinstance(payload, MonEventPayload):
             target["revision"] = max(target["revision"], payload.revision)
             if not payload.mon.is_empty():
                 mon_dict = payload.mon.to_dict()
-                target["roster"][f"0x{payload.mon.personality:08X}"] = mon_dict
-                # Keep party mirror updated if PID already in party
+                target["roster"][self._mon_key(payload.mon)] = mon_dict
+                # Keep party mirror updated if (personality, ot_id) is already in party
                 for idx, entry in enumerate(target["party"]):
-                    if entry.get("personality") == payload.mon.personality:
+                    if (
+                        entry.get("personality") == payload.mon.personality
+                        and entry.get("ot_id") == payload.mon.ot_id
+                    ):
                         target["party"][idx] = mon_dict
             changed = True
 
@@ -700,12 +730,18 @@ class BridgeStateTracker:
             return False
         tmp_path: Optional[Path] = None
         try:
+            if not self.state_file.name or self.state_file.is_dir():
+                logger.warning(
+                    "Failed to write state mirror '%s': path is a directory or has no filename",
+                    self.state_file,
+                )
+                return False
             self.state_file.parent.mkdir(parents=True, exist_ok=True)
             tmp_path = self.state_file.with_suffix(self.state_file.suffix + ".tmp")
             tmp_path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
             os.replace(tmp_path, self.state_file)
             return True
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             logger.warning("Failed to write state mirror '%s': %s", self.state_file, exc)
             if tmp_path is not None:
                 try:
@@ -879,6 +915,7 @@ class SoulLinkBridge:
         self._relay_connected = False
         self._partner_online = False
         self._sync_bridge_flags()
+        self.tracker.set_connection_status(False, False, 0)
         if writer is not None:
             if fast_reconnect:
                 self._fast_reconnect_writer = writer
@@ -995,6 +1032,7 @@ class SoulLinkBridge:
                 self._relay_connected = False
                 self._partner_online = False
                 self._sync_bridge_flags()
+                self.tracker.set_connection_status(False, False, 0)
                 transport = writer.transport
                 try:
                     writer.close()
@@ -1418,6 +1456,7 @@ class SoulLinkBridge:
                     self._relay_connected = False
                     self._partner_online = False
                     self._sync_bridge_flags()
+                    self.tracker.set_connection_status(False, False, 0)
 
             if self._stop_event.is_set():
                 break
@@ -1467,6 +1506,7 @@ class SoulLinkBridge:
         else:
             self._relay_connected = False
             self._partner_online = False
+            self.tracker.set_connection_status(False, False, 0)
         self._awaiting_room_handshake = None
         self._silent_close_writer = None
         self._fast_reconnect_writer = None
