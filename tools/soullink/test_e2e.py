@@ -4926,6 +4926,40 @@ dofile(script_path)
             backend.detach()
             rom.close()
 
+    async def test_issue20_restart_with_relay_down_clears_stale_online_state_file(self) -> None:
+        """Issue #20: a state file left online by a crashed bridge goes offline when the relay is unreachable."""
+        state_file = self.tmp / "issue20_restart.json"
+        BridgeStateTracker(state_file=state_file).set_connection_status(True, True, 2)
+        bridge = SoulLinkBridge(
+            backend=MmapFileBackend(self.tmp / "issue20_missing_mb.bin"),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            state_file=state_file,
+        )
+        with mock.patch("asyncio.open_connection", side_effect=ConnectionRefusedError):
+            await bridge.start()
+            try:
+                await tick_until(
+                    [],
+                    lambda: not json.loads(state_file.read_text(encoding="utf-8"))["partner_online"],
+                )
+            finally:
+                await bridge.stop()
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertFalse(saved["relay_connected"])
+        self.assertEqual(saved["peer_count"], 0)
+
+    def test_issue20_offline_status_is_retried_after_failed_write(self) -> None:
+        """Issue #20: a failed offline write must not suppress the next identical status write."""
+        state_file = self.tmp / "issue20_retry.json"
+        tracker = BridgeStateTracker(state_file=state_file)
+        tracker.set_connection_status(True, True, 2)
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            tracker.set_connection_status(False, False, 0)
+        self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["partner_online"])
+        tracker.set_connection_status(False, False, 0)
+        self.assertFalse(json.loads(state_file.read_text(encoding="utf-8"))["partner_online"])
+
     def test_issue20_roster_and_party_distinguish_same_personality_different_ot(self) -> None:
         """Issue #20: BridgeStateTracker keys roster and matches party entries by (personality, ot_id)."""
         state_file = self.tmp / "issue20_roster.json"

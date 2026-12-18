@@ -586,23 +586,14 @@ class BridgeStateTracker:
         relay_connected: bool,
         partner_online: bool,
         peer_count: int = 0,
-    ) -> bool:
-        """Update connection status directly (e.g., on silent disconnects) and persist if changed."""
-        new_relay = bool(relay_connected)
-        new_partner = bool(partner_online)
-        new_peers = int(peer_count)
-        if (
-            self.relay_connected == new_relay
-            and self.partner_online == new_partner
-            and self.peer_count == new_peers
-        ):
-            return False
-        self.relay_connected = new_relay
-        self.partner_online = new_partner
-        self.peer_count = new_peers
+    ) -> None:
+        """Update connection status directly (e.g., on silent disconnects) and persist it."""
+        self.relay_connected = bool(relay_connected)
+        self.partner_online = bool(partner_online)
+        self.peer_count = int(peer_count)
+        # Always write: the file may be stale after a crash or a failed write.
         if self.state_file is not None:
             self.save_json()
-        return True
 
     def reset_link_state(self) -> None:
         """Clear committed and staged link state on a new ROM session or partner change."""
