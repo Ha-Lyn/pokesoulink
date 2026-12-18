@@ -1445,21 +1445,27 @@ static void SoulLink_EvaluateLinks(void) {
             partnerEnc = SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, mapSec);
 
             for (i = 0u; i < localCount; i++) {
-                const SoulLinkMonRecord *m = &sSoulLinkState.save.localMons[localPool[i]];
+                u16 idx = localPool[i];
+                const SoulLinkMonRecord *m = &sSoulLinkState.save.localMons[idx];
                 if (m->metLocation == mapSec
                     && (m->flags & SL_MON_FLAG_WILD_ENCOUNTER) != 0u
                     && (m->flags & SL_MON_FLAG_EXTRA_ROUTE_CATCH) == 0u) {
-                    localMonIdx = (int)localPool[i];
-                    break;
+                    if (localMonIdx < 0
+                        || sSoulLinkState.localCatchSeq[idx] < sSoulLinkState.localCatchSeq[localMonIdx]) {
+                        localMonIdx = (int)idx;
+                    }
                 }
             }
             for (i = 0u; i < partnerCount; i++) {
-                const SoulLinkMonRecord *m = &sSoulLinkState.save.partnerMons[partnerPool[i]];
+                u16 idx = partnerPool[i];
+                const SoulLinkMonRecord *m = &sSoulLinkState.save.partnerMons[idx];
                 if (m->metLocation == mapSec
                     && (m->flags & SL_MON_FLAG_WILD_ENCOUNTER) != 0u
                     && (m->flags & SL_MON_FLAG_EXTRA_ROUTE_CATCH) == 0u) {
-                    partnerMonIdx = (int)partnerPool[i];
-                    break;
+                    if (partnerMonIdx < 0
+                        || sSoulLinkState.partnerCatchSeq[idx] < sSoulLinkState.partnerCatchSeq[partnerMonIdx]) {
+                        partnerMonIdx = (int)idx;
+                    }
                 }
             }
 
@@ -1916,6 +1922,7 @@ static void SoulLink_HandleFullSnapshot(const u8 *payload, u16 payloadLen) {
     if (sh.startIndex == 0u) {
         MI_CpuClear8(sSoulLinkState.snapshotStage, sizeof(sSoulLinkState.snapshotStage));
         sSoulLinkState.snapshotStageActive = TRUE;
+        sSoulLinkState.partnerEncounterSyncCommitted = FALSE;
         sSoulLinkState.snapshotStageRevision = sh.revision;
         sSoulLinkState.snapshotStageTotal = sh.totalMons;
         sSoulLinkState.snapshotStageNextSeq = sh.nextEventSeq;
@@ -2136,6 +2143,7 @@ static void SoulLink_HandleMonEvent(const u8 *payload, u16 payloadLen) {
                 SoulLink_OnPartnerMonDied(ev.mon.personality, ev.mon.otId);
             } else if (ev.eventType == SL_EV_CAUGHT) {
                 if (SoulLink_IsTrackableEncounterMapSec(ev.mon.metLocation)
+                    && (ev.mon.flags & SL_MON_FLAG_WILD_ENCOUNTER) != 0u
                     && (ev.mon.flags & SL_MON_FLAG_EXTRA_ROUTE_CATCH) == 0u
                     && SoulLink_GetEncounterState(sSoulLinkState.save.partnerEncounters, ev.mon.metLocation) == SL_ENC_UNVISITED) {
                     SoulLink_SetEncounterState(sSoulLinkState.save.partnerEncounters, ev.mon.metLocation, SL_ENC_CAUGHT);
@@ -3424,6 +3432,7 @@ void SoulLink_Init(SaveData *saveData) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerEncounterSyncCommitted = FALSE;
     sSoulLinkState.partnerCapFlags = 0u;
     sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
@@ -3499,6 +3508,7 @@ void SoulLink_OnNewGame(void) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerEncounterSyncCommitted = FALSE;
     sSoulLinkState.partnerCapFlags = 0u;
     sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
@@ -3520,6 +3530,7 @@ void SoulLink_OnNewGame(void) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerEncounterSyncCommitted = FALSE;
     sSoulLinkState.partnerCapFlags = 0u;
     sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
@@ -3669,6 +3680,7 @@ void SoulLink_OnSaveLoaded(SaveData *saveData) {
     sSoulLinkState.linkStageTotal = 0u;
     sSoulLinkState.linkStageNextIdx = 0u;
     sSoulLinkState.partnerSnapshotCommitted = FALSE;
+    sSoulLinkState.partnerEncounterSyncCommitted = FALSE;
     sSoulLinkState.partnerCapFlags = 0u;
     sSoulLinkState.pendingExcessCount = 0u;
     sSoulLinkState.gameplayActive = FALSE;
