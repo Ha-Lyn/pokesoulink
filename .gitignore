@@ -108,3 +108,6 @@ __pycache__
 .local-tools/
 .venv/
 *.pyc
+
+# SoulLink local config (copy from tools/soullink/soullink.example.toml)
+soullink.toml

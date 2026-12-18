@@ -1,0 +1,52 @@
+# PokeSoulLink — Exemplo de configuração unificada (TOML)
+#
+# Copie este arquivo para `soullink.toml` (no mesmo diretório ou na pasta de
+# execução) e ajuste conforme o seu ambiente. `soullink.toml` está no `.gitignore`
+# para evitar subir IPs/salas locais no Git.
+#
+# Precedência: flags da CLI > arquivo TOML > valores padrão.
+# Use `--config caminho/arquivo.toml` para apontar outro arquivo, ou
+# `--no-config` para ignorar qualquer `soullink.toml` local.
+
+[relay]
+# Endereço de bind do Mini Relay TCP ("0.0.0.0" aceita conexões externas/LAN;
+# use "127.0.0.1" para apenas local).
+host = "0.0.0.0"
+port = 43383
+max_room_size = 2
+verbose = false
+
+[relay.timeouts]
+write = 10.0
+close = 1.0
+send_queue_size = 256
+
+[bridge]
+# Endereço host:porta do Mini Relay TCP (alternativamente, use `relay_host` e `relay_port`).
+relay = "127.0.0.1:43383"
+# Código da sala (até 15 caracteres ASCII). Deixe vazio "" para usar o roomCode da ROM.
+room = "johto-duo"
+# Backend de leitura da RAM Mailbox: "procmem" (Linux) ou "mmap" (Lua / testes).
+backend = "procmem"
+poll_interval = 0.02
+inspect = false
+# Caminho opcional para espelho JSON ao vivo (útil para overlays/OBS). Deixe "" para desativar.
+state_file = ""
+verbose = false
+
+[bridge.procmem]
+# Nomes de processo (string separada por vírgula ou lista de strings).
+process = ["melonDS", "desmume"]
+# Descomente para fixar um PID específico do emulador:
+# pid = 12345
+
+[bridge.mmap]
+file = "/tmp/pokesoullink_mailbox.bin"
+
+[bridge.timeouts]
+reconnect_base = 0.25
+reconnect_max = 10.0
+max_rx_pending = 512
+rx_stall = 15.0
+send = 5.0
+close = 1.0
