@@ -48,6 +48,9 @@ class SoulLinkConfigTest(unittest.TestCase):
         self.assertEqual(cfg.bridge.backend, "procmem")
         self.assertEqual(cfg.bridge.process, "melonDS,desmume")
         self.assertIsNone(cfg.bridge.state_file)
+        self.assertFalse(cfg.rules.linked_encounters)
+        self.assertFalse(cfg.rules.delete_extra_route_catches)
+        self.assertFalse(cfg.rules.linked_party)
 
     def test_relay_cli_loads_toml_and_cli_overrides_toml(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,6 +259,54 @@ relay_port = 43399
             parse_relay_args(["--config", str(EXAMPLE_CONFIG_PATH), "--no-config"])
         with self.assertRaises(SystemExit):
             parse_bridge_args(["--config", str(EXAMPLE_CONFIG_PATH), "--no-config"])
+
+    def test_rules_section_toml_cli_override_and_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "rules.toml"
+            cfg_path.write_text(
+                """
+[bridge]
+room = "rules-room"
+
+[rules]
+linked_encounters = true
+delete_extra_route_catches = true
+linked_party = true
+""".strip(),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertTrue(cfg.rules.linked_encounters)
+            self.assertTrue(cfg.rules.delete_extra_route_catches)
+            self.assertTrue(cfg.rules.linked_party)
+
+            args = parse_bridge_args(["--config", str(cfg_path)])
+            self.assertTrue(args.linked_encounters)
+            self.assertTrue(args.delete_extra_route_catches)
+            self.assertTrue(args.linked_party)
+
+            overridden = parse_bridge_args(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--no-linked-encounters",
+                    "--no-delete-extra-route-catches",
+                    "--no-linked-party",
+                ]
+            )
+            self.assertFalse(overridden.linked_encounters)
+            self.assertFalse(overridden.delete_extra_route_catches)
+            self.assertFalse(overridden.linked_party)
+
+            bad_rules = Path(tmp) / "bad_rules.toml"
+            bad_rules.write_text("[rules]\nlinked_party = 1\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(bad_rules)
+
+            unknown_rule = Path(tmp) / "unknown_rule.toml"
+            unknown_rule.write_text("[rules]\nfoo = true\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(unknown_rule)
 
 
 if __name__ == "__main__":

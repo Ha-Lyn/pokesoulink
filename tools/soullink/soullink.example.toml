@@ -50,3 +50,14 @@ max_rx_pending = 512
 rx_stall = 15.0
 send = 5.0
 close = 1.0
+
+[rules]
+# Encontros linkados: o 1º encontro selvagem de cada rota/local é linkado entre os
+# dois jogadores; se um capturar e o outro nocautear/fugir, o capturado é deletado.
+linked_encounters = false
+# Quando `linked_encounters = true`, deleta automaticamente capturas extras feitas
+# em uma rota/local já usado; se `false`, capturas extras linkam pela fila normal.
+delete_extra_route_catches = false
+# Party linkada: se um Pokémon estiver na party de um jogador, o par linkado
+# correspondente também é mantido na party do outro jogador.
+linked_party = false

@@ -34,6 +34,8 @@ class PacketType(IntEnum):
     HEARTBEAT = 6
     RELAY_STATUS = 7
     LINK_SYNC = 8
+    ENCOUNTER_SYNC = 9
+    PARTY_SYNC = 10
 
 
 # Aliases matching C enum names
@@ -45,6 +47,8 @@ SL_PKT_ACK = PacketType.ACK
 SL_PKT_HEARTBEAT = PacketType.HEARTBEAT
 SL_PKT_RELAY_STATUS = PacketType.RELAY_STATUS
 SL_PKT_LINK_SYNC = PacketType.LINK_SYNC
+SL_PKT_ENCOUNTER_SYNC = PacketType.ENCOUNTER_SYNC
+SL_PKT_PARTY_SYNC = PacketType.PARTY_SYNC
 
 # ---------------------------------------------------------------------------
 # Pokemon Record Constants
@@ -62,6 +66,8 @@ SL_MON_FLAG_IS_DEAD = 0x0200
 SL_MON_FLAG_PENDING_DEATH = 0x0400
 SL_MON_FLAG_PENDING_RELEASE = 0x0800
 SL_MON_FLAG_LOCAL_FAINT = 0x1000
+SL_MON_FLAG_EXTRA_ROUTE_CATCH = 0x2000
+SL_MON_FLAG_WILD_ENCOUNTER = 0x4000
 
 
 class PairState(IntEnum):
@@ -110,6 +116,7 @@ class MonEventType(IntEnum):
     RELEASED = 5
     EVOLVED = 6
     UPDATED = 7
+    ENCOUNTER_FAILED = 8
 
 
 SL_EVENT_CAUGHT = MonEventType.CAUGHT
@@ -119,6 +126,26 @@ SL_EVENT_WITHDRAWN = MonEventType.WITHDRAWN
 SL_EVENT_RELEASED = MonEventType.RELEASED
 SL_EVENT_EVOLVED = MonEventType.EVOLVED
 SL_EVENT_UPDATED = MonEventType.UPDATED
+SL_EVENT_ENCOUNTER_FAILED = MonEventType.ENCOUNTER_FAILED
+
+SL_ENCOUNTER_MAPSEC_BASE = 126
+SL_ENCOUNTER_MAPSEC_COUNT = 109
+SL_ENCOUNTER_BYTES = 32
+
+
+class EncounterState(IntEnum):
+    UNVISITED = 0
+    CAUGHT = 1
+    FAILED = 2
+
+
+SL_ENC_UNVISITED = EncounterState.UNVISITED
+SL_ENC_CAUGHT = EncounterState.CAUGHT
+SL_ENC_FAILED = EncounterState.FAILED
+
+SL_RULE_LINKED_ENCOUNTERS = 0x01
+SL_RULE_DELETE_EXTRA = 0x02
+SL_RULE_LINKED_PARTY = 0x04
 
 # ---------------------------------------------------------------------------
 # Payload Formats & Sizes
@@ -155,6 +182,12 @@ SL_RELAY_STATUS_SIZE = struct.calcsize(SL_RELAY_STATUS_FMT)  # 4 bytes
 
 SL_LINK_SYNC_HDR_FMT = "<IIHHBBH"
 SL_LINK_SYNC_HDR_SIZE = struct.calcsize(SL_LINK_SYNC_HDR_FMT)  # 16 bytes
+
+SL_ENCOUNTER_SYNC_FMT = "<IHH32s"
+SL_ENCOUNTER_SYNC_SIZE = struct.calcsize(SL_ENCOUNTER_SYNC_FMT)  # 40 bytes
+
+SL_PARTY_SYNC_FMT = "<IIB3x6H"
+SL_PARTY_SYNC_SIZE = struct.calcsize(SL_PARTY_SYNC_FMT)  # 24 bytes
 
 # ---------------------------------------------------------------------------
 # RAM Mailbox Constants & Field Offsets (Total: 0x2060 = 8288 bytes)
@@ -202,6 +235,9 @@ SL_MB_OFF_RX_BUF = SL_MAILBOX_RX_OFFSET
 
 SL_BRIDGE_FLAG_RELAY_CONNECTED = 0x01
 SL_BRIDGE_FLAG_PARTNER_ONLINE = 0x02
+SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS = 0x0100
+SL_BRIDGE_FLAG_RULE_DELETE_EXTRA = 0x0200
+SL_BRIDGE_FLAG_RULE_LINKED_PARTY = 0x0400
 
 SL_ROM_FLAG_SAVE_LOADED = 0x01
 SL_ROM_FLAG_TRACKING_ACTIVE = 0x02
@@ -218,6 +254,8 @@ assert SL_HEARTBEAT_SIZE == 8
 assert SL_RELAY_STATUS_SIZE == 4
 assert SL_PAIR_SIZE == 20
 assert SL_LINK_SYNC_HDR_SIZE == 16
+assert SL_ENCOUNTER_SYNC_SIZE == 40
+assert SL_PARTY_SYNC_SIZE == 24
 assert SL_MAILBOX_HEADER_SIZE == 0x0060
 assert SL_MAILBOX_TX_OFFSET + SL_MAILBOX_RING_SIZE == SL_MAILBOX_RX_OFFSET
 assert SL_MAILBOX_RX_OFFSET + SL_MAILBOX_RING_SIZE == SL_MAILBOX_TOTAL_SIZE
@@ -877,6 +915,72 @@ class LinkSyncPayload:
 
 
 @dataclass
+class EncounterSyncPayload:
+    encounter_revision: int = 0
+    rule_flags: int = 0
+    pad: int = 0
+    encounters: bytes = b"\x00" * SL_ENCOUNTER_BYTES
+
+    def pack(self) -> bytes:
+        raw = bytes(self.encounters[:SL_ENCOUNTER_BYTES]).ljust(SL_ENCOUNTER_BYTES, b"\x00")
+        return struct.pack(
+            SL_ENCOUNTER_SYNC_FMT,
+            self.encounter_revision & 0xFFFFFFFF,
+            self.rule_flags & 0xFFFF,
+            self.pad & 0xFFFF,
+            raw,
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> EncounterSyncPayload:
+        if len(data) != SL_ENCOUNTER_SYNC_SIZE:
+            raise ProtocolError(
+                f"EncounterSyncPayload must be {SL_ENCOUNTER_SYNC_SIZE} bytes, got {len(data)}"
+            )
+        enc_rev, rule_flags, pad, raw = struct.unpack(SL_ENCOUNTER_SYNC_FMT, data)
+        return cls(
+            encounter_revision=enc_rev,
+            rule_flags=rule_flags,
+            pad=pad,
+            encounters=raw,
+        )
+
+
+@dataclass
+class PartySyncPayload:
+    party_sync_revision: int = 0
+    origin_trainer_id: int = 0
+    active_link_count: int = 0
+    active_link_ids: tuple[int, ...] = (0, 0, 0, 0, 0, 0)
+
+    def pack(self) -> bytes:
+        ids = list(self.active_link_ids[:SL_PARTY_SIZE])
+        while len(ids) < SL_PARTY_SIZE:
+            ids.append(0)
+        return struct.pack(
+            SL_PARTY_SYNC_FMT,
+            self.party_sync_revision & 0xFFFFFFFF,
+            self.origin_trainer_id & 0xFFFFFFFF,
+            self.active_link_count & 0xFF,
+            *(i & 0xFFFF for i in ids),
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> PartySyncPayload:
+        if len(data) != SL_PARTY_SYNC_SIZE:
+            raise ProtocolError(
+                f"PartySyncPayload must be {SL_PARTY_SYNC_SIZE} bytes, got {len(data)}"
+            )
+        vals = struct.unpack(SL_PARTY_SYNC_FMT, data)
+        return cls(
+            party_sync_revision=vals[0],
+            origin_trainer_id=vals[1],
+            active_link_count=vals[2],
+            active_link_ids=tuple(vals[3:9]),
+        )
+
+
+@dataclass
 class MailboxHeader:
     magic0: int = SL_MAILBOX_MAGIC0
     magic1: int = SL_MAILBOX_MAGIC1
@@ -989,6 +1093,8 @@ PayloadType = (
     | HeartbeatPayload
     | RelayStatusPayload
     | LinkSyncPayload
+    | EncounterSyncPayload
+    | PartySyncPayload
 )
 
 _PAYLOAD_DECODERS: dict[int, type] = {
@@ -1000,6 +1106,8 @@ _PAYLOAD_DECODERS: dict[int, type] = {
     SL_PKT_HEARTBEAT: HeartbeatPayload,
     SL_PKT_RELAY_STATUS: RelayStatusPayload,
     SL_PKT_LINK_SYNC: LinkSyncPayload,
+    SL_PKT_ENCOUNTER_SYNC: EncounterSyncPayload,
+    SL_PKT_PARTY_SYNC: PartySyncPayload,
 }
 
 _PAYLOAD_TO_PKT_TYPE: dict[type, PacketType] = {
@@ -1142,6 +1250,15 @@ def format_packet_summary(
         init = " INITIAL" if (payload.flags & SL_LINK_SYNC_FLAG_INITIAL_LINK) else ""
         return (
             f"{base} linkRev={payload.link_revision} leader=0x{payload.leader_trainer_id:08X} "
-            f"entries={payload.start_index}+{payload.count}/{payload.total_entries}{init}{last}"
+            f"entries={payload.start_index}+{payload.count}/{payload.total_entries} "
+            f"rules=0x{payload.pad:04X}{init}{last}"
+        )
+    if isinstance(payload, EncounterSyncPayload):
+        return f"{base} encRev={payload.encounter_revision} rules=0x{payload.rule_flags:04X}"
+    if isinstance(payload, PartySyncPayload):
+        ids = [str(i) for i in payload.active_link_ids[: payload.active_link_count]]
+        return (
+            f"{base} partyRev={payload.party_sync_revision} "
+            f"origin=0x{payload.origin_trainer_id:08X} linkIds=[{','.join(ids)}]"
         )
     return f"{base} payload={payload!r}"
