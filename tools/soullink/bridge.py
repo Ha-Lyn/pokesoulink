@@ -941,7 +941,11 @@ class SoulLinkBridge:
                 "good checkpoint is only in RAM; save again in-game to retry."
             )
         else:
-            logger.info("ROM wrote the SoulLink checkpoint (ExtraSaveChunk #6) to Flash again")
+            # The ROM also clears the bit on a save reload or New Game without
+            # writing anything, so a clear bit is not proof of a successful write.
+            logger.info(
+                "ROM no longer reports a SoulLink checkpoint (ExtraSaveChunk #6) write failure"
+            )
 
     def _detect_rom_reset(self, hdr: MailboxHeader) -> bool:
         if hdr.session_gen != 0 and hdr.bridge_ack_gen != hdr.session_gen:
@@ -971,6 +975,12 @@ class SoulLinkBridge:
         )
         self._rx_pending.clear()
         self._awaiting_room_handshake = None
+        if self._rom_save_flush_failed:
+            logger.warning(
+                "ROM reset while its last SoulLink checkpoint (ExtraSaveChunk #6) write had "
+                "failed; SoulLink progress that never reached Flash was discarded"
+            )
+            self._rom_save_flush_failed = False
         self.tracker.reset_link_state()
         self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)

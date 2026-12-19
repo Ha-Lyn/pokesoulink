@@ -251,7 +251,7 @@ PY
 
 Whenever you **save the game normally via the in-game SAVE menu**, the ROM automatically persists the SoulLink state (your local tracking + partner's latest known roster + pending outbox) to **`ExtraSaveChunk #6`** (pages `47..49` in both mirrored banks of the 512 KB Flash chip, without breaking existing saves).
 
-If that SoulLink write fails on the Flash chip, the main save is still kept and the game goes on, but the ROM raises the `SL_ROM_FLAG_SAVE_FLUSH_FAILED` (`0x04`) bit in the mailbox `romFlags` and `bridge.py` logs a warning: `ROM could not write the SoulLink checkpoint (ExtraSaveChunk #6) to Flash`. Until then, SoulLink progress since the last good checkpoint lives only in RAM. Save again in-game to retry; the bridge logs `ROM wrote the SoulLink checkpoint (ExtraSaveChunk #6) to Flash again` once a write succeeds.
+If that SoulLink write fails on the Flash chip, the main save is still kept and the game goes on, but the ROM raises the `SL_ROM_FLAG_SAVE_FLUSH_FAILED` (`0x04`) bit in the mailbox `romFlags` and `bridge.py` logs a warning: `ROM could not write the SoulLink checkpoint (ExtraSaveChunk #6) to Flash`. Until then, SoulLink progress since the last good checkpoint lives only in RAM. Save again in-game to retry. When the bit turns off, the bridge logs `ROM no longer reports a SoulLink checkpoint (ExtraSaveChunk #6) write failure`; the bit also turns off when you load a save or start a New Game, so that line alone does not prove the retry worked. If the game is reset before a successful retry, the bridge logs a warning that the progress that never reached Flash was discarded.
 
 To inspect your `.sav` or `.dsv` on disk and confirm the partner data is stored locally:
 
