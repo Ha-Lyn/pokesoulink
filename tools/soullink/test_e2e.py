@@ -2268,7 +2268,7 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             rom_a.close()
 
     async def test_rom_reset_after_flush_failure_does_not_report_recovery(self) -> None:
-        """Issue #9 review: a ROM reset after a failed write warns that progress was lost, never 'recovered'."""
+        """Issue #9 review: a ROM reset after a failed write warns that progress may be lost, never 'written'."""
         rom_a = SimulatedRomInstance(
             mailbox_path=self.tmp / "flush_reset_mb.bin",
             save_path=self.tmp / "flush_reset_save.json",
@@ -2284,7 +2284,7 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             poll_interval=0.01,
         )
         failed_text = "could not write the SoulLink checkpoint (ExtraSaveChunk #6)"
-        discarded_text = "progress that never reached Flash was discarded"
+        discarded_text = "progress that never reached Flash may have been lost"
         cleared_text = "no longer reports a SoulLink checkpoint (ExtraSaveChunk #6) write failure"
         try:
             with self.assertLogs("soullink.bridge", level="INFO") as logs:
@@ -2303,7 +2303,11 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 new_gen = rom_a.session_gen
                 await tick_until(
                     [rom_a],
-                    lambda: bridge_a._last_session_gen == new_gen and rom_a.relay_connected,
+                    lambda: (
+                        bridge_a._last_session_gen == new_gen
+                        and rom_a.relay_connected
+                        and not bridge_a._rom_save_flush_failed
+                    ),
                     timeout=3.0,
                 )
                 for _ in range(10):
@@ -2314,9 +2318,12 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             discarded = [msg for msg in logs.output if discarded_text in msg]
             self.assertEqual(len(discarded), 1)
             self.assertTrue(discarded[0].startswith("WARNING:"))
-            self.assertFalse(any(cleared_text in msg for msg in logs.output))
+            # The bit is gone after the reset: only the neutral line may follow,
+            # after the reset warning, and nothing claims the checkpoint was written.
+            cleared = [msg for msg in logs.output if cleared_text in msg]
+            self.assertEqual(len(cleared), 1)
+            self.assertGreater(logs.output.index(cleared[0]), logs.output.index(discarded[0]))
             self.assertFalse(any("to Flash again" in msg for msg in logs.output))
-            self.assertFalse(bridge_a._rom_save_flush_failed)
         finally:
             await bridge_a.stop()
             rom_a.close()

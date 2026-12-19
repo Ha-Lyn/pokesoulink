@@ -1038,6 +1038,8 @@ static int WriteExtraSaveChunkNonFatal(
         code += _extract_public_fn(source, "BOOL SoulLink_FlushSave(SaveData *saveData) {")
         code += _extract_public_fn(source, "void SoulLink_OnSaveWritten(SaveData *saveData) {")
         code += _extract_static_fn(source, "GetRomFlags")
+        code += "static void SoulLinkTransport_Init(void) {}\n"
+        code += _extract_public_fn(source, "void SoulLink_Init(SaveData *saveData) {")
         return code
 
     def test_transient_flash_read_fail_preserves_unread_checkpoint(self) -> None:
@@ -1182,6 +1184,23 @@ int main(void) {
     assert(sSoulLinkState.flashWriteFailed == TRUE);
     sSoulLinkState.flashLoadPending = TRUE; /* forces the full reload path */
     SoulLink_OnSaveLoaded(&saveData);
+    assert(sSoulLinkState.flashWriteFailed == FALSE);
+    assert(SoulLink_GetRomFlags(TRUE) == okFlags);
+
+    /* 6) Re-init that keeps the loaded (dirty) save keeps the failure report */
+    sSoulLinkState.saveDirty = TRUE;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(sSoulLinkState.flashWriteFailed == TRUE);
+    SoulLink_Init(&saveData);
+    assert(sSoulLinkState.saveLoaded == TRUE);
+    assert(sSoulLinkState.saveDirty == TRUE);
+    assert(sSoulLinkState.flashWriteFailed == TRUE);
+    assert(SoulLink_GetRomFlags(TRUE) == (okFlags | SL_ROM_FLAG_SAVE_FLUSH_FAILED));
+
+    /* 7) Cold init (no save loaded yet) starts with no failure report */
+    sSoulLinkState.saveLoaded = FALSE;
+    gMockReadMode = 1;
+    SoulLink_Init(&saveData);
     assert(sSoulLinkState.flashWriteFailed == FALSE);
     assert(SoulLink_GetRomFlags(TRUE) == okFlags);
     return 0;

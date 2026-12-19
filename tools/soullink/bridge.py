@@ -976,11 +976,13 @@ class SoulLinkBridge:
         self._rx_pending.clear()
         self._awaiting_room_handshake = None
         if self._rom_save_flush_failed:
+            # Keep _rom_save_flush_failed: if the ROM kept its loaded save across
+            # the reset it still reports the failure; otherwise the next poll logs
+            # the neutral "no longer reports" line.
             logger.warning(
                 "ROM reset while its last SoulLink checkpoint (ExtraSaveChunk #6) write had "
-                "failed; SoulLink progress that never reached Flash was discarded"
+                "failed; SoulLink progress that never reached Flash may have been lost"
             )
-            self._rom_save_flush_failed = False
         self.tracker.reset_link_state()
         self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)

@@ -23,7 +23,8 @@
  * (WRITE_STATUS_TOTAL_FAIL: the new copy reached no Flash mirror, so Flash still
  * holds the previous checkpoint). Non-fatal: the main save is still complete; the ROM keeps
  * saveDirty and retries on the next in-game SAVE. Cleared once a write lands
- * on at least one mirror, or when a new save is loaded / a New Game starts.
+ * on at least one mirror, or when a save is reloaded from Flash / a New Game
+ * starts. A re-init that keeps the loaded save keeps the flag too.
  */
 #define SL_ROM_FLAG_SAVE_FLUSH_FAILED  0x04u
 

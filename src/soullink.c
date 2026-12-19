@@ -3449,6 +3449,9 @@ void SoulLink_Init(SaveData *saveData) {
 
     if (!alreadyLoaded) {
         sSoulLinkState.saveDirty = FALSE;
+        // A loaded save keeps its dirty state across re-init, so it keeps the
+        // matching chunk #6 write-failure report too.
+        sSoulLinkState.flashWriteFailed = FALSE;
     }
     sSoulLinkState.ramStateDirty = TRUE;
     sSoulLinkState.isProcessingIncoming = FALSE;
@@ -3481,7 +3484,6 @@ void SoulLink_Init(SaveData *saveData) {
     MI_CpuClear8(sSoulLinkState.partnerCatchSeq, sizeof(sSoulLinkState.partnerCatchSeq));
     sSoulLinkState.nextCatchSeq = 0u;
     sSoulLinkState.flashLoadPending = FALSE;
-    sSoulLinkState.flashWriteFailed = FALSE;
     sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
