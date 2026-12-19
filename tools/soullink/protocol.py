@@ -241,6 +241,8 @@ SL_BRIDGE_FLAG_RULE_LINKED_PARTY = 0x0400
 
 SL_ROM_FLAG_SAVE_LOADED = 0x01
 SL_ROM_FLAG_TRACKING_ACTIVE = 0x02
+# Last ExtraSaveChunk #6 write reached no Flash mirror (non-fatal; main save is intact).
+SL_ROM_FLAG_SAVE_FLUSH_FAILED = 0x04
 
 # Sanity assertions evaluated on module import
 assert SL_PKT_HEADER_SIZE == 8

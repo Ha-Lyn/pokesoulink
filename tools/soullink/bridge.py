@@ -65,6 +65,7 @@ try:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROM_FLAG_SAVE_FLUSH_FAILED,
         SL_ROOM_CODE_LEN,
         SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
@@ -119,6 +120,7 @@ except ImportError:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROM_FLAG_SAVE_FLUSH_FAILED,
         SL_ROOM_CODE_LEN,
         SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
@@ -775,6 +777,7 @@ class SoulLinkBridge:
         self._tx_lock = asyncio.Lock()
         self._last_session_gen: Optional[int] = None
         self._last_rom_heartbeat: Optional[int] = None
+        self._rom_save_flush_failed = False
         self._awaiting_room_handshake: Optional[str] = None
         self._silent_close_writer: Optional[asyncio.StreamWriter] = None
         self._fast_reconnect_writer: Optional[asyncio.StreamWriter] = None
@@ -925,6 +928,25 @@ class SoulLinkBridge:
             return False
         return (prev_hb - curr_hb) < 0x80000000
 
+    def _report_rom_save_status(self, hdr: MailboxHeader) -> None:
+        """Log when the ROM reports (or clears) a failed SoulLink Flash checkpoint write."""
+        failed = bool(hdr.rom_flags & SL_ROM_FLAG_SAVE_FLUSH_FAILED)
+        if failed == self._rom_save_flush_failed:
+            return
+        self._rom_save_flush_failed = failed
+        if failed:
+            logger.warning(
+                "ROM could not write the SoulLink checkpoint (ExtraSaveChunk #6) to Flash. "
+                "The main save is intact, but SoulLink progress since the last "
+                "good checkpoint is only in RAM; save again in-game to retry."
+            )
+        else:
+            # The ROM also clears the bit on a save reload or New Game without
+            # writing anything, so a clear bit is not proof of a successful write.
+            logger.info(
+                "ROM no longer reports a SoulLink checkpoint (ExtraSaveChunk #6) write failure"
+            )
+
     def _detect_rom_reset(self, hdr: MailboxHeader) -> bool:
         if hdr.session_gen != 0 and hdr.bridge_ack_gen != hdr.session_gen:
             return True
@@ -953,6 +975,14 @@ class SoulLinkBridge:
         )
         self._rx_pending.clear()
         self._awaiting_room_handshake = None
+        if self._rom_save_flush_failed:
+            # Keep _rom_save_flush_failed: if the ROM kept its loaded save across
+            # the reset it still reports the failure; otherwise the next poll logs
+            # the neutral "no longer reports" line.
+            logger.warning(
+                "ROM reset while its last SoulLink checkpoint (ExtraSaveChunk #6) write had "
+                "failed; SoulLink progress that never reached Flash may have been lost"
+            )
         self.tracker.reset_link_state()
         self.backend.write_u32(SL_MB_OFF_TX_READ_IDX, 0)
         self.backend.write_u32(SL_MB_OFF_RX_WRITE_IDX, 0)
@@ -1254,6 +1284,7 @@ class SoulLinkBridge:
                 else:
                     self._last_session_gen = hdr.session_gen
                     self._last_rom_heartbeat = hdr.rom_heartbeat
+                self._report_rom_save_status(hdr)
 
                 # Keep roomCode updated if configured and empty in mailbox.
                 if self.room and not hdr.room_code:

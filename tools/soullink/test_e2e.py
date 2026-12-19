@@ -112,6 +112,7 @@ try:
         SL_PKT_RELAY_STATUS,
         SL_PROTO_VERSION,
         SL_RELAY_STATUS_SIZE,
+        SL_ROM_FLAG_SAVE_FLUSH_FAILED,
         SL_ROM_FLAG_SAVE_LOADED,
         SL_ROM_FLAG_TRACKING_ACTIVE,
         SL_ROOM_CODE_LEN,
@@ -233,6 +234,7 @@ except ImportError:
         SL_PKT_RELAY_STATUS,
         SL_PROTO_VERSION,
         SL_RELAY_STATUS_SIZE,
+        SL_ROM_FLAG_SAVE_FLUSH_FAILED,
         SL_ROM_FLAG_SAVE_LOADED,
         SL_ROM_FLAG_TRACKING_ACTIVE,
         SL_ROOM_CODE_LEN,
@@ -315,6 +317,7 @@ class SimulatedRomInstance:
 
         # Transient runtime session state
         self.save_loaded: bool = True
+        self.save_flush_failed: bool = False
         self.relay_connected: bool = False
         self.partner_online: bool = False
         self.peer_count: int = 0
@@ -723,6 +726,8 @@ class SimulatedRomInstance:
             if self.save_loaded
             else 0
         )
+        if self.save_loaded and self.save_flush_failed:
+            rom_flags |= SL_ROM_FLAG_SAVE_FLUSH_FAILED
         self._write_u32(SL_MB_OFF_ROM_FLAGS, rom_flags)
         self._write_u32(SL_MB_OFF_LOCAL_REVISION, self.local_revision)
         self._write_u32(SL_MB_OFF_PARTNER_REVISION, self.partner_revision)
@@ -2207,6 +2212,118 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(fail_msgs), 1)
             self.assertEqual(len(attach_msgs), 1)
             self.assertGreater(attach_msgs[0], fail_msgs[0])
+        finally:
+            await bridge_a.stop()
+            rom_a.close()
+
+    async def test_rom_save_flush_failure_flag_is_logged_once_and_clears(self) -> None:
+        """Issue #9: SL_ROM_FLAG_SAVE_FLUSH_FAILED makes the bridge warn once, and log again when it clears."""
+        self.assertEqual(SL_ROM_FLAG_SAVE_FLUSH_FAILED, 0x04)
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "flush_fail_mb.bin",
+            save_path=self.tmp / "flush_fail_save.json",
+            trainer_id=0x44440003,
+            trainer_name="GOLD",
+            room_code="flush-room",
+        )
+        bridge_a = SoulLinkBridge(
+            backend=MmapFileBackend(self.tmp / "flush_fail_mb.bin"),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="flush-room",
+            poll_interval=0.01,
+        )
+        warning_text = "could not write the SoulLink checkpoint (ExtraSaveChunk #6)"
+        recovered_text = "no longer reports a SoulLink checkpoint (ExtraSaveChunk #6) write failure"
+        try:
+            with self.assertLogs("soullink.bridge", level="INFO") as logs:
+                await bridge_a.start()
+                await tick_until([rom_a], lambda: rom_a.relay_connected, timeout=3.0)
+                self.assertFalse(any(warning_text in msg for msg in logs.output))
+
+                rom_a.save_flush_failed = True
+                await tick_until(
+                    [rom_a], lambda: bridge_a._rom_save_flush_failed, timeout=3.0
+                )
+                # Flag stays set for many polls: the warning must not repeat.
+                for _ in range(10):
+                    rom_a.tick()
+                    await asyncio.sleep(0.02)
+
+                rom_a.save_flush_failed = False
+                await tick_until(
+                    [rom_a], lambda: not bridge_a._rom_save_flush_failed, timeout=3.0
+                )
+
+            warnings = [msg for msg in logs.output if warning_text in msg]
+            recovered = [msg for msg in logs.output if recovered_text in msg]
+            self.assertEqual(len(warnings), 1)
+            self.assertTrue(warnings[0].startswith("WARNING:"))
+            self.assertEqual(len(recovered), 1)
+            self.assertGreater(logs.output.index(recovered[0]), logs.output.index(warnings[0]))
+            # The bridge only reports the flag; the link itself keeps working.
+            self.assertTrue(rom_a.relay_connected)
+        finally:
+            await bridge_a.stop()
+            rom_a.close()
+
+    async def test_rom_reset_after_flush_failure_does_not_report_recovery(self) -> None:
+        """Issue #9 review: a ROM reset after a failed write warns that progress may be lost, never 'written'."""
+        rom_a = SimulatedRomInstance(
+            mailbox_path=self.tmp / "flush_reset_mb.bin",
+            save_path=self.tmp / "flush_reset_save.json",
+            trainer_id=0x44440004,
+            trainer_name="GOLD",
+            room_code="flush-reset",
+        )
+        bridge_a = SoulLinkBridge(
+            backend=MmapFileBackend(self.tmp / "flush_reset_mb.bin"),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="flush-reset",
+            poll_interval=0.01,
+        )
+        failed_text = "could not write the SoulLink checkpoint (ExtraSaveChunk #6)"
+        discarded_text = "progress that never reached Flash may have been lost"
+        cleared_text = "no longer reports a SoulLink checkpoint (ExtraSaveChunk #6) write failure"
+        try:
+            with self.assertLogs("soullink.bridge", level="INFO") as logs:
+                await bridge_a.start()
+                await tick_until([rom_a], lambda: rom_a.relay_connected, timeout=3.0)
+
+                rom_a.save_flush_failed = True
+                await tick_until(
+                    [rom_a], lambda: bridge_a._rom_save_flush_failed, timeout=3.0
+                )
+
+                # Soft reset before a successful retry: the fresh ROM clears the bit
+                # without writing anything.
+                rom_a.save_flush_failed = False
+                rom_a.soft_reset()
+                new_gen = rom_a.session_gen
+                await tick_until(
+                    [rom_a],
+                    lambda: (
+                        bridge_a._last_session_gen == new_gen
+                        and rom_a.relay_connected
+                        and not bridge_a._rom_save_flush_failed
+                    ),
+                    timeout=3.0,
+                )
+                for _ in range(10):
+                    rom_a.tick()
+                    await asyncio.sleep(0.02)
+
+            self.assertEqual(sum(failed_text in msg for msg in logs.output), 1)
+            discarded = [msg for msg in logs.output if discarded_text in msg]
+            self.assertEqual(len(discarded), 1)
+            self.assertTrue(discarded[0].startswith("WARNING:"))
+            # The bit is gone after the reset: only the neutral line may follow,
+            # after the reset warning, and nothing claims the checkpoint was written.
+            cleared = [msg for msg in logs.output if cleared_text in msg]
+            self.assertEqual(len(cleared), 1)
+            self.assertGreater(logs.output.index(cleared[0]), logs.output.index(discarded[0]))
+            self.assertFalse(any("to Flash again" in msg for msg in logs.output))
         finally:
             await bridge_a.stop()
             rom_a.close()
