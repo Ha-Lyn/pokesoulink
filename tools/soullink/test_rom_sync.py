@@ -443,6 +443,7 @@ enum {
 };
 #define SL_ROM_FLAG_SAVE_LOADED     (1u << 0)
 #define SL_ROM_FLAG_TRACKING_ACTIVE (1u << 1)
+#define SL_ROM_FLAG_SAVE_FLUSH_FAILED (1u << 2)
 #define SL_BRIDGE_FLAG_RELAY_CONNECTED (1u << 0)
 #define SL_BRIDGE_FLAG_PARTNER_ONLINE  (1u << 1)
 #define SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS 0x0100u
@@ -579,6 +580,7 @@ static void SoulLink_ProcessPendingActions(SaveData *s) { (void)s; }
             "ScanLocalParty",
         ):
             code += _extract_static_fn(source, name)
+        code += _extract_static_fn(source, "GetRomFlags")
         code += _extract_public_fn(source, "void SoulLink_FrameUpdate(SaveData *saveData) {")
 
         code += r"""
@@ -928,8 +930,7 @@ int main(void) {
 """
         _compile_and_run(code, "full_roster_converge")
 
-    def test_transient_flash_read_fail_preserves_unread_checkpoint(self) -> None:
-        """Major #4: LOAD_STATUS_TOTAL_FAIL keeps load pending, blocks baseline overwrite, and recovers when reads succeed."""
+    def _flash_save_harness(self) -> str:
         source, types, runtime = self._soullink_base_harness()
         code = (
             r"""
@@ -953,10 +954,14 @@ enum {
     LOAD_STATUS_IS_GOOD = 1,
     LOAD_STATUS_TOTAL_FAIL = 3,
     WRITE_STATUS_SUCCESS = 2,
-    WRITE_STATUS_NEXT = 1
+    WRITE_STATUS_NEXT = 1,
+    WRITE_STATUS_TOTAL_FAIL = 3
 };
 #define MI_CpuClear8(dst,n) memset(dst,0,n)
 #define MI_CpuCopy8(src,dst,n) memcpy(dst,src,n)
+#define SL_ROM_FLAG_SAVE_LOADED       0x01u
+#define SL_ROM_FLAG_TRACKING_ACTIVE   0x02u
+#define SL_ROM_FLAG_SAVE_FLUSH_FAILED 0x04u
 
 typedef struct { int waitingAsync; } AsyncWriteMan;
 typedef struct {
@@ -981,6 +986,7 @@ static SoulLinkSaveData gFlashCheckpoint;
 static int gMockReadMode = 0; /* 0=TOTAL_FAIL, 1=IS_GOOD, 2=NOT_EXIST */
 static int gReadCalls = 0;
 static int gWriteCalls = 0;
+static int gMockWriteStatus = WRITE_STATUS_SUCCESS;
 static SoulLinkSaveData gLastWritten;
 
 static PlayerProfile *Save_PlayerData_GetProfile(SaveData *s) { (void)s; return &gProfile; }
@@ -1018,8 +1024,10 @@ static int WriteExtraSaveChunkNonFatal(
 ) {
     (void)s; (void)idx; (void)tmpBuf; (void)bufSize;
     gWriteCalls++;
-    memcpy(&gLastWritten, inBuf, sizeof(gLastWritten));
-    return WRITE_STATUS_SUCCESS;
+    if (gMockWriteStatus != WRITE_STATUS_TOTAL_FAIL) {
+        memcpy(&gLastWritten, inBuf, sizeof(gLastWritten));
+    }
+    return gMockWriteStatus;
 }
 """
         )
@@ -1029,7 +1037,12 @@ static int WriteExtraSaveChunkNonFatal(
         code += _extract_public_fn(source, "void SoulLink_OnSaveLoaded(SaveData *saveData) {")
         code += _extract_public_fn(source, "BOOL SoulLink_FlushSave(SaveData *saveData) {")
         code += _extract_public_fn(source, "void SoulLink_OnSaveWritten(SaveData *saveData) {")
+        code += _extract_static_fn(source, "GetRomFlags")
+        return code
 
+    def test_transient_flash_read_fail_preserves_unread_checkpoint(self) -> None:
+        """Major #4: LOAD_STATUS_TOTAL_FAIL keeps load pending, blocks baseline overwrite, and recovers when reads succeed."""
+        code = self._flash_save_harness()
         code += r"""
 int main(void) {
     SaveData saveData = {0};
@@ -1095,6 +1108,86 @@ int main(void) {
 }
 """
         _compile_and_run(code, "flash_recovery")
+
+    def test_chunk6_write_failure_is_reported_and_retried(self) -> None:
+        """Issue #9: a chunk #6 write that reaches no mirror is exposed via romFlags, stays dirty and clears on retry."""
+        code = self._flash_save_harness()
+        code += r"""
+int main(void) {
+    SaveData saveData = {0};
+    const u32 okFlags = SL_ROM_FLAG_SAVE_LOADED | SL_ROM_FLAG_TRACKING_ACTIVE;
+
+    /* Fresh save: chunk absent, baseline dirty, no failure reported yet */
+    sSoulLinkState.initialized = TRUE;
+    gMockReadMode = 2;
+    SoulLink_OnSaveLoaded(&saveData);
+    assert(sSoulLinkState.saveDirty == TRUE);
+    assert(SoulLink_GetRomFlags(TRUE) == okFlags);
+    assert(SoulLink_GetRomFlags(FALSE) == 0u);
+
+    /* 1) SAVE whose chunk #6 write reaches no mirror: main save completes, failure is published */
+    gMockWriteStatus = WRITE_STATUS_TOTAL_FAIL;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(gWriteCalls == 1);
+    assert(sSoulLinkState.flashWriteFailed == TRUE);
+    assert(sSoulLinkState.saveDirty == TRUE);
+    assert(SoulLink_GetRomFlags(TRUE) == (okFlags | SL_ROM_FLAG_SAVE_FLUSH_FAILED));
+    assert(SoulLink_GetRomFlags(FALSE) == 0u);
+
+    /* 2) Next SAVE retries; a degraded write (first mirror only) clears the failure but stays dirty */
+    gMockWriteStatus = WRITE_STATUS_NEXT;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(gWriteCalls == 2);
+    assert(sSoulLinkState.flashWriteFailed == FALSE);
+    assert(sSoulLinkState.saveDirty == TRUE);
+    assert(SoulLink_GetRomFlags(TRUE) == okFlags);
+
+    /* 3) Fail again, then a full success clears both the failure and saveDirty */
+    gMockWriteStatus = WRITE_STATUS_TOTAL_FAIL;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(sSoulLinkState.flashWriteFailed == TRUE);
+    gMockWriteStatus = WRITE_STATUS_SUCCESS;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(gWriteCalls == 4);
+    assert(sSoulLinkState.flashWriteFailed == FALSE);
+    assert(sSoulLinkState.saveDirty == FALSE);
+    assert(SoulLink_GetRomFlags(TRUE) == okFlags);
+
+    /* 4) Recovered pending load whose write then fails keeps saveDirty so the next SAVE retries */
+    memset(&sSoulLinkState, 0, sizeof(sSoulLinkState));
+    sSoulLinkState.initialized = TRUE;
+    gMockReadMode = 0;
+    SoulLink_OnSaveLoaded(&saveData);
+    assert(sSoulLinkState.flashLoadPending == TRUE);
+    assert(sSoulLinkState.saveDirty == FALSE);
+    SoulLinkSave_Init(&gFlashCheckpoint);
+    gFlashCheckpoint.localTrainerId = 0x12345678u;
+    gMockReadMode = 1;
+    gMockWriteStatus = WRITE_STATUS_TOTAL_FAIL;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(sSoulLinkState.flashLoadPending == FALSE);
+    assert(sSoulLinkState.flashWriteFailed == TRUE);
+    assert(sSoulLinkState.saveDirty == TRUE);
+    gMockWriteStatus = WRITE_STATUS_SUCCESS;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(sSoulLinkState.flashWriteFailed == FALSE);
+    assert(sSoulLinkState.saveDirty == FALSE);
+
+    /* 5) Loading a different save from Flash clears a stale failure report */
+    gMockWriteStatus = WRITE_STATUS_TOTAL_FAIL;
+    SoulLink_OnSaveWritten(&saveData); /* not dirty: no write attempted */
+    assert(sSoulLinkState.flashWriteFailed == FALSE);
+    sSoulLinkState.saveDirty = TRUE;
+    SoulLink_OnSaveWritten(&saveData);
+    assert(sSoulLinkState.flashWriteFailed == TRUE);
+    sSoulLinkState.flashLoadPending = TRUE; /* forces the full reload path */
+    SoulLink_OnSaveLoaded(&saveData);
+    assert(sSoulLinkState.flashWriteFailed == FALSE);
+    assert(SoulLink_GetRomFlags(TRUE) == okFlags);
+    return 0;
+}
+"""
+        _compile_and_run(code, "flash_write_failure")
 
     def _linking_and_actions_harness(self) -> str:
         source, types, runtime = self._soullink_base_harness()

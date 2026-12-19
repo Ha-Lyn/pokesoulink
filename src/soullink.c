@@ -79,6 +79,7 @@ typedef struct SoulLinkRuntimeState {
     BOOL              snapshotRestartNeeded;
     BOOL              fullSyncNeeded;
     BOOL              flashLoadPending;
+    BOOL              flashWriteFailed;
     BOOL              handshakePending;
     BOOL              partyUpdatePending;
     BOOL              outboxOverflowed;
@@ -3480,6 +3481,7 @@ void SoulLink_Init(SaveData *saveData) {
     MI_CpuClear8(sSoulLinkState.partnerCatchSeq, sizeof(sSoulLinkState.partnerCatchSeq));
     sSoulLinkState.nextCatchSeq = 0u;
     sSoulLinkState.flashLoadPending = FALSE;
+    sSoulLinkState.flashWriteFailed = FALSE;
     sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
@@ -3556,6 +3558,7 @@ void SoulLink_OnNewGame(void) {
     MI_CpuClear8(sSoulLinkState.partnerCatchSeq, sizeof(sSoulLinkState.partnerCatchSeq));
     sSoulLinkState.nextCatchSeq = 0u;
     sSoulLinkState.flashLoadPending = FALSE;
+    sSoulLinkState.flashWriteFailed = FALSE;
     sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
@@ -3728,6 +3731,7 @@ void SoulLink_OnSaveLoaded(SaveData *saveData) {
     MI_CpuClear8(sSoulLinkState.partnerCatchSeq, sizeof(sSoulLinkState.partnerCatchSeq));
     sSoulLinkState.nextCatchSeq = 0u;
     sSoulLinkState.flashLoadPending = FALSE;
+    sSoulLinkState.flashWriteFailed = FALSE;
     sSoulLinkState.handshakePending = FALSE;
     sSoulLinkState.partyUpdatePending = FALSE;
     sSoulLinkState.outboxOverflowed = FALSE;
@@ -3809,14 +3813,21 @@ BOOL SoulLink_FlushSave(SaveData *saveData) {
 
     if (writeRes == WRITE_STATUS_SUCCESS) {
         sSoulLinkState.saveDirty = FALSE;
+        sSoulLinkState.flashWriteFailed = FALSE;
         return TRUE;
     }
     if (writeRes == WRITE_STATUS_NEXT) {
         // First mirror succeeded with the newest copy, but the second mirror write failed.
         // Keep saveDirty TRUE so the next normal save repairs the degraded mirror.
         sSoulLinkState.saveDirty = TRUE;
+        sSoulLinkState.flashWriteFailed = FALSE;
         return TRUE;
     }
+    // The new copy reached no mirror: the main save is still complete, but the
+    // SoulLink checkpoint on Flash is stale. Keep saveDirty so the next SAVE retries,
+    // and expose the failure via SL_ROM_FLAG_SAVE_FLUSH_FAILED.
+    sSoulLinkState.saveDirty = TRUE;
+    sSoulLinkState.flashWriteFailed = TRUE;
     return FALSE;
 }
 
@@ -3845,8 +3856,24 @@ void SoulLink_OnSaveWritten(SaveData *saveData) {
         SoulLink_FlushRamStateIfDirty();
     }
     if (sSoulLinkState.saveDirty || sSoulLinkState.flashLoadPending) {
-        SoulLink_FlushSave(saveData);
+        // Non-fatal: the main save already completed. A chunk #6 write that
+        // reached no mirror is recorded in flashWriteFailed by FlushSave and
+        // published to the bridge through romFlags (see SoulLink_GetRomFlags).
+        (void)SoulLink_FlushSave(saveData);
     }
+}
+
+static u32 SoulLink_GetRomFlags(BOOL hasSave) {
+    u32 romFlags;
+
+    if (!hasSave) {
+        return 0u;
+    }
+    romFlags = SL_ROM_FLAG_SAVE_LOADED | SL_ROM_FLAG_TRACKING_ACTIVE;
+    if (sSoulLinkState.flashWriteFailed) {
+        romFlags |= SL_ROM_FLAG_SAVE_FLUSH_FAILED;
+    }
+    return romFlags;
 }
 
 void SoulLink_FrameUpdate(SaveData *saveData) {
@@ -3863,11 +3890,10 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
 
     sSoulLinkState.frameTick++;
     hasSave = (saveData != NULL && Save_FileExists(saveData) && !saveData->isNewGame);
-    if (hasSave) {
-        romFlags = SL_ROM_FLAG_SAVE_LOADED | SL_ROM_FLAG_TRACKING_ACTIVE;
-    } else if (sSoulLinkState.saveLoaded) {
+    if (!hasSave && sSoulLinkState.saveLoaded) {
         SoulLink_OnNewGame();
     }
+    romFlags = SoulLink_GetRomFlags(hasSave);
 
     SoulLink_FlushRamStateIfDirty();
 

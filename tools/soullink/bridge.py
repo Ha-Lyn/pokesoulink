@@ -65,6 +65,7 @@ try:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROM_FLAG_SAVE_FLUSH_FAILED,
         SL_ROOM_CODE_LEN,
         SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
@@ -119,6 +120,7 @@ except ImportError:
         SL_PKT_HANDSHAKE,
         SL_PKT_HEADER_SIZE,
         SL_PKT_RELAY_STATUS,
+        SL_ROM_FLAG_SAVE_FLUSH_FAILED,
         SL_ROOM_CODE_LEN,
         SL_ROOM_CODE_MAX_CHARS,
         SoulLinkMonRecord,
@@ -775,6 +777,7 @@ class SoulLinkBridge:
         self._tx_lock = asyncio.Lock()
         self._last_session_gen: Optional[int] = None
         self._last_rom_heartbeat: Optional[int] = None
+        self._rom_save_flush_failed = False
         self._awaiting_room_handshake: Optional[str] = None
         self._silent_close_writer: Optional[asyncio.StreamWriter] = None
         self._fast_reconnect_writer: Optional[asyncio.StreamWriter] = None
@@ -924,6 +927,21 @@ class SoulLinkBridge:
         if curr_hb >= prev_hb:
             return False
         return (prev_hb - curr_hb) < 0x80000000
+
+    def _report_rom_save_status(self, hdr: MailboxHeader) -> None:
+        """Log when the ROM reports (or clears) a failed SoulLink Flash checkpoint write."""
+        failed = bool(hdr.rom_flags & SL_ROM_FLAG_SAVE_FLUSH_FAILED)
+        if failed == self._rom_save_flush_failed:
+            return
+        self._rom_save_flush_failed = failed
+        if failed:
+            logger.warning(
+                "ROM could not write the SoulLink checkpoint (ExtraSaveChunk #6) to Flash. "
+                "The main save is intact, but SoulLink progress since the last "
+                "good checkpoint is only in RAM; save again in-game to retry."
+            )
+        else:
+            logger.info("ROM wrote the SoulLink checkpoint (ExtraSaveChunk #6) to Flash again")
 
     def _detect_rom_reset(self, hdr: MailboxHeader) -> bool:
         if hdr.session_gen != 0 and hdr.bridge_ack_gen != hdr.session_gen:
@@ -1254,6 +1272,7 @@ class SoulLinkBridge:
                 else:
                     self._last_session_gen = hdr.session_gen
                     self._last_rom_heartbeat = hdr.rom_heartbeat
+                self._report_rom_save_status(hdr)
 
                 # Keep roomCode updated if configured and empty in mailbox.
                 if self.room and not hdr.room_code:
