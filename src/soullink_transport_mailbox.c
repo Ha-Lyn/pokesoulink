@@ -157,7 +157,11 @@ BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void *payloa
     DC_InvalidateRange(&gSoulLinkMailbox, SOULLINK_MAILBOX_HDR_SIZE);
 
     writeIdx = gSoulLinkMailbox.txWriteIdx & SOULLINK_RING_MASK;
-    readIdx = gSoulLinkMailbox.txReadIdx & SOULLINK_RING_MASK;
+    if (gSoulLinkMailbox.bridgeAckGen == gSoulLinkMailbox.sessionGen) {
+        readIdx = gSoulLinkMailbox.txReadIdx & SOULLINK_RING_MASK;
+    } else {
+        readIdx = 0u;
+    }
     used = (writeIdx - readIdx) & SOULLINK_RING_MASK;
     freeSpace = (SOULLINK_RING_SIZE - 1u) - used;
     totalLen = (u32)sizeof(SoulLinkPacketHeader) + (u32)payloadLen;

@@ -25,7 +25,7 @@ from typing import Callable, Optional
 from unittest import mock
 
 try:
-    from .bridge import MmapFileBackend, ProcMemBackend, SoulLinkBridge, parse_args as parse_bridge_args
+    from .bridge import BridgeStateTracker, MmapFileBackend, ProcMemBackend, SoulLinkBridge, parse_args as parse_bridge_args
     from .protocol import (
         AckPayload,
         FullSnapshotPayload,
@@ -146,7 +146,7 @@ try:
         validate_max_room_size,
     )
 except ImportError:
-    from bridge import MmapFileBackend, ProcMemBackend, SoulLinkBridge, parse_args as parse_bridge_args  # type: ignore[no-redef]
+    from bridge import BridgeStateTracker, MmapFileBackend, ProcMemBackend, SoulLinkBridge, parse_args as parse_bridge_args  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
         AckPayload,
         FullSnapshotPayload,
@@ -1643,8 +1643,8 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             saved_mirror = json.loads(state_file_a.read_text(encoding="utf-8"))
             self.assertEqual(saved_mirror["room"], "johto-link")
             self.assertTrue(saved_mirror["partner_online"])
-            self.assertIn(f"0x{sentret_pid:08X}", saved_mirror["local"]["roster"])
-            self.assertIn(f"0x{totodile_pid:08X}", saved_mirror["partner"]["roster"])
+            self.assertIn(f"0x{sentret_pid:08X}:0x{rom_a.trainer_id:08X}", saved_mirror["local"]["roster"])
+            self.assertIn(f"0x{totodile_pid:08X}:0x{rom_b.trainer_id:08X}", saved_mirror["partner"]["roster"])
 
         finally:
             await bridge_a.stop()
@@ -1843,7 +1843,7 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 lambda: pid2 in rom_b.partner_roster and state_file.exists(),
             )
             saved = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertIn(f"0x{pid2:08X}", saved["local"]["roster"])
+            self.assertIn(f"0x{pid2:08X}:0x{rom_a.trainer_id:08X}", saved["local"]["roster"])
         finally:
             await bridge_a.stop()
             await bridge_b.stop()
@@ -4761,6 +4761,294 @@ dofile(script_path)
             await bridge_b.stop()
             rom_a.close()
             rom_b.close()
+
+    async def test_issue19_reset_during_tx_copy_aborts_before_send(self) -> None:
+        """Issue #19: ROM reset occurring during TX frame copy aborts before TCP send and preserves txReadIdx=0."""
+        rom = SimulatedRomInstance(
+            mailbox_path=self.tmp / "issue19_copy_mb.bin",
+            save_path=self.tmp / "issue19_copy_save.json",
+            trainer_id=0x19000001,
+            trainer_name="GOLD",
+            room_code="issue19-copy",
+        )
+        backend = MmapFileBackend(self.tmp / "issue19_copy_mb.bin")
+        self.addCleanup(backend.detach)
+        bridge = SoulLinkBridge(
+            backend=backend,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="issue19-copy",
+        )
+        try:
+            self.assertTrue(backend.attach())
+            bridge._on_attach()
+            bridge._relay_connected = True
+            rom._send_handshake()
+            self.assertGreater(backend.read_u32(SL_MB_OFF_TX_WRITE_IDX), 0)
+
+            orig_read_tx = backend.read_tx_bytes
+            read_calls = 0
+
+            def _read_tx_with_reset(read_idx: int, count: int, ring_size: int = SL_MAILBOX_RING_SIZE) -> bytes:
+                nonlocal read_calls
+                data = orig_read_tx(read_idx, count, ring_size)
+                read_calls += 1
+                # Trigger ROM reset right after full frame is copied, BEFORE TCP send
+                if read_calls == 2:
+                    rom.soft_reset(preserve_bridge_fields=False)
+                return data
+
+            sent_frames: list[bytes] = []
+
+            async def _record_send(frame: bytes) -> bool:
+                sent_frames.append(frame)
+                return True
+
+            backend.read_tx_bytes = _read_tx_with_reset  # type: ignore[method-assign]
+            bridge._send_tcp_frame = _record_send  # type: ignore[method-assign]
+
+            forwarded = await bridge._drain_tx_from_mailbox()
+            self.assertEqual(forwarded, 0)
+            self.assertEqual(sent_frames, [])
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_READ_IDX), 0)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_SESSION_GEN), 2)
+        finally:
+            backend.detach()
+            rom.close()
+
+    async def test_issue19_tx_ring_wrap_to_zero_commits_normally(self) -> None:
+        """Issue #19: normal TX ring wrap where txWriteIdx lands on 0 must NOT be treated as a ROM reset."""
+        rom = SimulatedRomInstance(
+            mailbox_path=self.tmp / "issue19_wrap_mb.bin",
+            save_path=self.tmp / "issue19_wrap_save.json",
+            trainer_id=0x19000002,
+            trainer_name="GOLD",
+            room_code="issue19-wrap",
+        )
+        backend = MmapFileBackend(self.tmp / "issue19_wrap_mb.bin")
+        self.addCleanup(backend.detach)
+        bridge = SoulLinkBridge(
+            backend=backend,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="issue19-wrap",
+        )
+        try:
+            self.assertTrue(backend.attach())
+            bridge._on_attach()
+            bridge._relay_connected = True
+
+            # Build a 56-byte HANDSHAKE frame (8-byte header + 48-byte payload) and position
+            # the TX ring at (4096 - 56) so writing a second frame wraps txWriteIdx exactly to 0!
+            frame1 = pack_packet(
+                HandshakePayload(trainer_id=rom.trainer_id, local_revision=1, room_code="issue19-wrap"),
+                pkt_type=SL_PKT_HANDSHAKE,
+                seq=1,
+            )
+            frame_len = len(frame1)
+            start_idx = SL_MAILBOX_RING_SIZE - (2 * frame_len)
+            mid_idx = SL_MAILBOX_RING_SIZE - frame_len
+
+            # Put frame1 at [start_idx .. mid_idx)
+            backend.write_bytes(SL_MAILBOX_TX_OFFSET + start_idx, frame1)
+            backend.write_u32(SL_MB_OFF_TX_READ_IDX, start_idx)
+            backend.write_u32(SL_MB_OFF_TX_WRITE_IDX, mid_idx)
+
+            sent_frames: list[bytes] = []
+
+            async def _send_and_wrap(frame: bytes) -> bool:
+                sent_frames.append(frame)
+                # While frame1 is in flight, ROM writes frame2 at [mid_idx .. 4096),
+                # wrapping txWriteIdx cleanly from mid_idx -> 0!
+                if len(sent_frames) == 1:
+                    backend.write_bytes(SL_MAILBOX_TX_OFFSET + mid_idx, frame1)
+                    backend.write_u32(SL_MB_OFF_TX_WRITE_IDX, 0)
+                return True
+
+            bridge._send_tcp_frame = _send_and_wrap  # type: ignore[method-assign]
+
+            forwarded = await bridge._drain_tx_from_mailbox()
+            self.assertEqual(forwarded, 1)
+            self.assertEqual(len(sent_frames), 1)
+            # txReadIdx MUST advance to mid_idx (NOT stay stuck at start_idx!)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_READ_IDX), mid_idx)
+
+            # Second drain forwards frame2 and advances txReadIdx to 0 (matching txWriteIdx=0)
+            forwarded2 = await bridge._drain_tx_from_mailbox()
+            self.assertEqual(forwarded2, 1)
+            self.assertEqual(len(sent_frames), 2)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_READ_IDX), 0)
+            self.assertEqual(backend.read_u32(SL_MB_OFF_TX_WRITE_IDX), 0)
+        finally:
+            backend.detach()
+            rom.close()
+
+    async def test_issue20_silent_disconnect_updates_state_file(self) -> None:
+        """Issue #20: silent disconnect on ROM reset updates --state-file to offline even if reconnect fails."""
+        state_file = self.tmp / "issue20_silent.json"
+        rom = SimulatedRomInstance(
+            mailbox_path=self.tmp / "issue20_silent_mb.bin",
+            save_path=self.tmp / "issue20_silent_save.json",
+            trainer_id=0x20000001,
+            trainer_name="GOLD",
+            room_code="issue20-silent",
+        )
+        backend = MmapFileBackend(self.tmp / "issue20_silent_mb.bin")
+        self.addCleanup(backend.detach)
+        bridge = SoulLinkBridge(
+            backend=backend,
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            room="issue20-silent",
+            state_file=state_file,
+        )
+        try:
+            self.assertTrue(backend.attach())
+            bridge._on_attach()
+            # Simulate partner coming online and persisting to state_file
+            bridge._inject_relay_status(connected_to_relay=1, partner_online=1, peer_count=2)
+            saved_online = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertTrue(saved_online["relay_connected"])
+            self.assertTrue(saved_online["partner_online"])
+            self.assertEqual(saved_online["peer_count"], 2)
+
+            # Trigger ROM reset -> _handle_rom_reset calls _disconnect_relay_connection(suppress_status=True)
+            rom.soft_reset(preserve_bridge_fields=True)
+            hdr = backend.read_header()
+            self.assertTrue(bridge._detect_rom_reset(hdr))
+            bridge._handle_rom_reset(hdr)
+
+            saved_offline = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertFalse(saved_offline["relay_connected"])
+            self.assertFalse(saved_offline["partner_online"])
+            self.assertEqual(saved_offline["peer_count"], 0)
+        finally:
+            backend.detach()
+            rom.close()
+
+    async def test_issue20_restart_with_relay_down_clears_stale_online_state_file(self) -> None:
+        """Issue #20: a state file left online by a crashed bridge goes offline when the relay is unreachable."""
+        state_file = self.tmp / "issue20_restart.json"
+        BridgeStateTracker(state_file=state_file).set_connection_status(True, True, 2)
+        bridge = SoulLinkBridge(
+            backend=MmapFileBackend(self.tmp / "issue20_missing_mb.bin"),
+            relay_host="127.0.0.1",
+            relay_port=self.port,
+            state_file=state_file,
+        )
+        with mock.patch("asyncio.open_connection", side_effect=ConnectionRefusedError):
+            await bridge.start()
+            try:
+                await tick_until(
+                    [],
+                    lambda: not json.loads(state_file.read_text(encoding="utf-8"))["partner_online"],
+                )
+            finally:
+                await bridge.stop()
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertFalse(saved["relay_connected"])
+        self.assertEqual(saved["peer_count"], 0)
+
+    def test_issue20_offline_status_is_retried_after_failed_write(self) -> None:
+        """Issue #20: a failed offline write must not suppress the next identical status write."""
+        state_file = self.tmp / "issue20_retry.json"
+        tracker = BridgeStateTracker(state_file=state_file)
+        tracker.set_connection_status(True, True, 2)
+        with mock.patch("os.replace", side_effect=OSError("disk full")):
+            tracker.set_connection_status(False, False, 0)
+        self.assertTrue(json.loads(state_file.read_text(encoding="utf-8"))["partner_online"])
+        tracker.set_connection_status(False, False, 0)
+        self.assertFalse(json.loads(state_file.read_text(encoding="utf-8"))["partner_online"])
+
+    def test_issue20_roster_and_party_distinguish_same_personality_different_ot(self) -> None:
+        """Issue #20: BridgeStateTracker keys roster and matches party entries by (personality, ot_id)."""
+        state_file = self.tmp / "issue20_roster.json"
+        tracker = BridgeStateTracker(state_file=state_file)
+        shared_pid = 0xCAFEBABE
+        mon_ot1 = SoulLinkMonRecord(
+            personality=shared_pid,
+            ot_id=0x00010001,
+            species=25,
+            hp=30,
+            max_hp=30,
+            level=10,
+            location=SL_LOC_PARTY,
+        )
+        mon_ot2 = SoulLinkMonRecord(
+            personality=shared_pid,
+            ot_id=0x00020002,
+            species=133,
+            hp=25,
+            max_hp=25,
+            level=10,
+            location=SL_LOC_PARTY,
+        )
+
+        # PartyUpdatePayload with both mons sharing personality but distinct ot_id
+        tracker.observe(
+            "TX",
+            SoulLinkPacketHeader(pkt_type=SL_PKT_PARTY_UPDATE, seq=1),
+            PartyUpdatePayload(revision=1, party_count=2, party=[mon_ot1, mon_ot2]),
+        )
+        key1 = f"0x{shared_pid:08X}:0x{mon_ot1.ot_id:08X}"
+        key2 = f"0x{shared_pid:08X}:0x{mon_ot2.ot_id:08X}"
+        self.assertIn(key1, tracker.local["roster"])
+        self.assertIn(key2, tracker.local["roster"])
+        self.assertEqual(tracker.local["roster"][key1]["species"], 25)
+        self.assertEqual(tracker.local["roster"][key2]["species"], 133)
+
+        # MonEventPayload updating only mon_ot2 must NOT overwrite mon_ot1 in party or roster
+        mon_ot2_damaged = SoulLinkMonRecord(
+            personality=shared_pid,
+            ot_id=0x00020002,
+            species=133,
+            hp=5,
+            max_hp=25,
+            level=11,
+            location=SL_LOC_PARTY,
+        )
+        tracker.observe(
+            "TX",
+            SoulLinkPacketHeader(pkt_type=SL_PKT_MON_EVENT, seq=2),
+            MonEventPayload(event_type=SL_EVENT_UPDATED, revision=2, mon=mon_ot2_damaged),
+        )
+        self.assertEqual(tracker.local["roster"][key1]["hp"], 30)
+        self.assertEqual(tracker.local["roster"][key2]["hp"], 5)
+        self.assertEqual(tracker.local["party"][0]["ot_id"], 0x00010001)
+        self.assertEqual(tracker.local["party"][0]["hp"], 30)
+        self.assertEqual(tracker.local["party"][1]["ot_id"], 0x00020002)
+        self.assertEqual(tracker.local["party"][1]["hp"], 5)
+
+        # FullSnapshotPayload preserves both entries under composite keys
+        tracker.observe(
+            "RX",
+            SoulLinkPacketHeader(pkt_type=SL_PKT_FULL_SNAPSHOT, seq=3),
+            FullSnapshotPayload(
+                revision=1,
+                total_mons=2,
+                start_index=0,
+                count=2,
+                flags=SL_SNAPSHOT_FLAG_IS_LAST_CHUNK,
+                mons=[mon_ot1, mon_ot2_damaged],
+            ),
+        )
+        saved = json.loads(state_file.read_text(encoding="utf-8"))
+        self.assertIn(key1, saved["partner"]["roster"])
+        self.assertIn(key2, saved["partner"]["roster"])
+        self.assertEqual(saved["partner"]["roster"][key1]["species"], 25)
+        self.assertEqual(saved["partner"]["roster"][key2]["species"], 133)
+
+    def test_issue20_state_file_pointing_to_directory_does_not_crash(self) -> None:
+        """Issue #20: --state-file pointing to '.', '/' or an existing directory logs warning and returns False."""
+        for dir_path in (".", "/", self.tmp):
+            tracker = BridgeStateTracker(state_file=dir_path)
+            self.assertFalse(tracker.save_json())
+            # Also verify observe() handles directory state_file without raising ValueError/OSError
+            tracker.observe(
+                "RX",
+                SoulLinkPacketHeader(pkt_type=SL_PKT_RELAY_STATUS, seq=1),
+                RelayStatusPayload(connected_to_relay=1, partner_online=1, peer_count=2),
+            )
 
 
 if __name__ == "__main__":

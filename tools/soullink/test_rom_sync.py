@@ -765,6 +765,29 @@ int main(void) {
     assert(outHdr.seq == 88u);
     assert(payloadOut[0] == 0xB4u);
     assert(SoulLinkTransport_RecvPacket(&outHdr, payloadOut, sizeof(payloadOut)) == FALSE);
+
+    /* Issue #19: SendPacket MUST ignore stale txReadIdx while bridgeAckGen != sessionGen */
+    SoulLinkTransport_BumpSessionGen();
+    assert(gSoulLinkMailbox.bridgeAckGen != gSoulLinkMailbox.sessionGen);
+    assert(gSoulLinkMailbox.txWriteIdx == 0u);
+    /* Simulate bridge racing a stale txReadIdx=16 into the freshly reset mailbox */
+    gSoulLinkMailbox.txReadIdx = 16u;
+    /* Without the bridgeAckGen guard, used=(0-16)&4095=4080 => freeSpace=15 < 24 => SendPacket would fail! */
+    {
+        u8 txPayload[16];
+        memset(txPayload, 0x3Cu, sizeof(txPayload));
+        assert(SoulLinkTransport_SendPacket(SL_PKT_HEARTBEAT, 0u, 99u, txPayload, sizeof(txPayload)) == TRUE);
+        assert(gSoulLinkMailbox.txWriteIdx == sizeof(SoulLinkPacketHeader) + sizeof(txPayload));
+    }
+    /* Once bridge resets txReadIdx=0 and publishes bridgeAckGen=sessionGen, SendPacket honors txReadIdx again */
+    gSoulLinkMailbox.txReadIdx = gSoulLinkMailbox.txWriteIdx;
+    gSoulLinkMailbox.bridgeAckGen = gSoulLinkMailbox.sessionGen;
+    {
+        u8 txPayload[16];
+        memset(txPayload, 0x7Au, sizeof(txPayload));
+        assert(SoulLinkTransport_SendPacket(SL_PKT_HEARTBEAT, 0u, 100u, txPayload, sizeof(txPayload)) == TRUE);
+        assert(gSoulLinkMailbox.txWriteIdx == 2u * (sizeof(SoulLinkPacketHeader) + sizeof(txPayload)));
+    }
     return 0;
 }
 """

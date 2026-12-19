@@ -185,7 +185,7 @@ Ao passar `--state-file /tmp/soullink_state.json`, o bridge mantém um espelho J
     "trainer_name": "ALEX",
     "revision": 0,
     "party": [ ... ],
-    "roster": { "0xCB0DA008": { ... } }
+    "roster": { "0xCB0DA008:0xD6EABEE6": { ... } }
   },
   "partner": {
     "trainer_id": 3203339063,
