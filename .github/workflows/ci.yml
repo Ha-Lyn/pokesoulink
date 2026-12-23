@@ -1,4 +1,4 @@
-name: Python tests
+name: CI
 
 on:
   pull_request:  # opened, reopened, and new commits pushed to the PR
@@ -18,3 +18,12 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y lua5.4
       - run: python -m unittest discover -s tools/soullink
       - run: python -m unittest discover -s tools/progress
+
+  format:
+    runs-on: ubuntu-24.04  # ships git-clang-format-18
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2  # HEAD is the PR merge commit, HEAD^1 the base branch
+      # checks only the lines the PR changes; pathspecs mirror .clang-format-ignore
+      - run: git clang-format-18 --diff HEAD^1 HEAD -- . ':!lib' ':!tools/nitrogfx'
