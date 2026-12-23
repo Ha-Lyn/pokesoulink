@@ -17,6 +17,7 @@ import mmap
 import os
 from pathlib import Path
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -1836,6 +1837,24 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             await assert_dropped(refused_reader)
             self.assertEqual(self.server.rooms_snapshot, {"cap": 2})
 
+    async def test_dead_peer_detection_enabled_on_both_ends(self) -> None:
+        rom_a, rom_b, bridge_a, _ = self._make_pair()
+        try:
+            await bridge_a.start()
+            for _ in range(200):
+                if bridge_a._writer is not None and self.server._clients:
+                    break
+                await asyncio.sleep(0.01)
+            relay_client = next(iter(self.server._clients))
+            for writer in (bridge_a._writer, relay_client.writer):
+                sock = writer.get_extra_info("socket")
+                self.assertNotEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+                self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT), 3)
+        finally:
+            await bridge_a.stop()
+            rom_a.close()
+            rom_b.close()
+
     async def test_unwritable_state_file_does_not_drop_frames_or_break_loops(self) -> None:
         """Thread #10: --state-file I/O errors never drop frames or terminate bridge loops."""
         # Create a regular file where the state-file's parent directory would be -> mkdir raises OSError
@@ -2044,6 +2063,9 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 self.written = bytearray()
                 self._hang_drain: asyncio.Future[None] = loop.create_future()
                 self._hang_close: asyncio.Future[None] = loop.create_future()
+
+            def get_extra_info(self, name: str, default=None):
+                return default
 
             def is_closing(self) -> bool:
                 return self.closed

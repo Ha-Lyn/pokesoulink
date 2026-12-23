@@ -82,7 +82,7 @@ try:
         unpack_packet,
         validate_room_code,
     )
-    from .relay_server import read_framed_packet
+    from .relay_server import enable_dead_peer_detection, read_framed_packet
 except ImportError:
     from config import ConfigError, load_config  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
@@ -137,7 +137,7 @@ except ImportError:
         unpack_packet,
         validate_room_code,
     )
-    from relay_server import read_framed_packet  # type: ignore[no-redef]
+    from relay_server import enable_dead_peer_detection, read_framed_packet  # type: ignore[no-redef]
 
 logger = logging.getLogger("soullink.bridge")
 
@@ -1386,6 +1386,7 @@ class SoulLinkBridge:
                     asyncio.open_connection(self.relay_host, self.relay_port),
                     timeout=5.0,
                 )
+                enable_dead_peer_detection(writer)
                 self._reader = reader
                 self._writer = writer
                 backoff = self.reconnect_base

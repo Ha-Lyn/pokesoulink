@@ -19,6 +19,7 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import signal
+import socket
 import sys
 from typing import Optional
 
@@ -191,6 +192,32 @@ class RelayClient:
                     transport.abort()
                 except Exception:
                     pass
+
+
+def enable_dead_peer_detection(writer: asyncio.StreamWriter) -> None:
+    """Make the OS close the socket about 30s after the other side silently vanishes.
+
+    Uses TCP probes instead of an idle timeout, which would drop players who
+    pause the emulator. Keepalive covers an idle socket; TCP_USER_TIMEOUT covers
+    one with unacknowledged data, where keepalive does not run.
+    """
+    # shortcut: TCP_USER_TIMEOUT is Linux-only; elsewhere the OS retransmission limit applies
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (
+            ("TCP_KEEPIDLE", 15),
+            ("TCP_KEEPALIVE", 15),  # macOS name for TCP_KEEPIDLE
+            ("TCP_KEEPINTVL", 5),
+            ("TCP_KEEPCNT", 3),
+            ("TCP_USER_TIMEOUT", 30_000),
+        ):
+            if hasattr(socket, name):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+    except OSError as exc:
+        logger.debug("Could not enable dead peer detection: %s", exc)
 
 
 async def read_framed_packet(
@@ -541,6 +568,7 @@ class SoulLinkRelayServer:
             logger.warning("Connection limit (%d) reached; refusing %s", MAX_CONNECTIONS, peer_addr)
             writer.transport.abort()
             return
+        enable_dead_peer_detection(writer)
         cid = self._next_client_id
         self._next_client_id += 1
 
