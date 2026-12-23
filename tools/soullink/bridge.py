@@ -1394,7 +1394,6 @@ class SoulLinkBridge:
                 enable_dead_peer_detection(writer)
                 self._reader = reader
                 self._writer = writer
-                backoff = self.reconnect_base
                 connected_this_attempt = True
                 logger.info("Connected to relay %s:%d", self.relay_host, self.relay_port)
 
@@ -1445,6 +1444,16 @@ class SoulLinkBridge:
                             self._relay_connected = bool(status.connected_to_relay)
                             self._partner_online = bool(status.partner_online)
                             self._sync_bridge_flags()
+                            if status.connected_to_relay:
+                                # Only an accepted room ends the backoff; a refused
+                                # bridge would otherwise retry at full speed forever.
+                                backoff = self.reconnect_base
+                            elif status.peer_count:
+                                logger.warning("Relay refused the connection: the room is full")
+                            else:
+                                logger.warning(
+                                    "Relay refused the connection: this room code is not allowed there"
+                                )
                         except ProtocolError:
                             pass
 

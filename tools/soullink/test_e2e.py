@@ -1895,6 +1895,27 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 rom_a.close()
                 rom_b.close()
 
+    async def test_refused_bridge_logs_reason_and_backs_off(self) -> None:
+        async with SoulLinkRelayServer(
+            host="127.0.0.1", port=0, rooms=frozenset({"secret-room"})
+        ) as relay:
+            rom_a, rom_b, bridge_a, _ = self._make_pair(room="wrong-room")
+            bridge_a.relay_port = relay.bound_port
+            bridge_a.reconnect_max = 10.0
+            try:
+                with self.assertLogs("soullink.bridge", "INFO") as logs:
+                    await bridge_a.start()
+                    # The delay doubles only if a refusal does not reset it.
+                    await tick_until(
+                        [rom_a],
+                        lambda: any("Reconnecting to relay in 0.40s" in line for line in logs.output),
+                    )
+                self.assertTrue(any("room code is not allowed" in line for line in logs.output))
+            finally:
+                await bridge_a.stop()
+                rom_a.close()
+                rom_b.close()
+
     async def test_unwritable_state_file_does_not_drop_frames_or_break_loops(self) -> None:
         """Thread #10: --state-file I/O errors never drop frames or terminate bridge loops."""
         # Create a regular file where the state-file's parent directory would be -> mkdir raises OSError
