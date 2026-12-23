@@ -1903,6 +1903,21 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(bridge_b.relay_connected)
                 self.assertEqual(relay.rooms_snapshot.get("tls-room"), 1)
 
+                # Sockets that never start the TLS handshake count towards the cap.
+                await bridge_b.stop()
+                with mock.patch.object(sys.modules[SoulLinkRelayServer.__module__], "MAX_CONNECTIONS", 3):
+                    silent = [
+                        await asyncio.open_connection("127.0.0.1", relay.bound_port) for _ in range(6)
+                    ]
+                    await tick_until(
+                        [rom_a, rom_b],
+                        lambda: len([c for c in relay._clients if not c.closed]) == 3,
+                    )
+                    self.assertEqual(relay.rooms_snapshot.get("tls-room"), 1)
+                    for _, writer in silent:
+                        writer.close()
+                await bridge_b.start()
+
                 bridge_b.ssl_context = bridge_a.ssl_context
                 await tick_until(
                     [rom_a, rom_b],

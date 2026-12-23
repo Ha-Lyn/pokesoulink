@@ -306,8 +306,6 @@ class SoulLinkRelayServer:
             self._handle_connection,
             host=self.host,
             port=self.port,
-            ssl=self.ssl_context,
-            ssl_handshake_timeout=10.0 if self.ssl_context else None,
         )
         self._running = True
         logger.info(
@@ -371,6 +369,9 @@ class SoulLinkRelayServer:
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if self.ssl_context is not None:
+            # Leave the client's first TLS bytes in the socket until start_tls reads them.
+            writer.transport.pause_reading()
         task = asyncio.create_task(self._client_loop(reader, writer))
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
@@ -588,6 +589,10 @@ class SoulLinkRelayServer:
         logger.debug("Client #%d connected from %s", cid, peer_addr)
 
         try:
+            if self.ssl_context is not None:
+                # Not start_server(ssl=...): that hides sockets from the connection
+                # cap until their handshake ends.
+                await writer.start_tls(self.ssl_context, ssl_handshake_timeout=10.0)
             while not client.closed and not client.replaced:
                 result = await read_framed_packet(reader)
                 if result is None or client.closed or client.replaced:
@@ -622,8 +627,8 @@ class SoulLinkRelayServer:
                     break
         except ProtocolError as exc:
             logger.warning("Client #%d (%s) protocol error: %s", cid, peer_addr, exc)
-        except (ConnectionError, OSError, asyncio.CancelledError):
-            pass
+        except (ConnectionError, OSError, asyncio.CancelledError) as exc:
+            logger.debug("Client #%d (%s) connection ended: %r", cid, peer_addr, exc)
         finally:
             if not client.replaced:
                 self._remove_from_room(client, notify=True)
