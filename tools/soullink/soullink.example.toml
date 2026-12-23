@@ -18,6 +18,10 @@ max_room_size = 2
 # preencha sempre que o relay estiver acessível pela internet. Gere um código com:
 #   python3 -c "import secrets; print(secrets.token_urlsafe(11))"
 rooms = []
+# TLS opcional: sem certificado o relay usa TCP puro (LAN, Tailscale ou jogo casual).
+# Para criptografar, preencha os dois e use `relay = "tls://dominio:43383"` no bridge.
+tls_cert = ""
+tls_key = ""
 verbose = false
 
 [relay.timeouts]

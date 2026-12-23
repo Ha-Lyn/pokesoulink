@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 import logging
 import signal
 import socket
+import ssl
 import sys
 from typing import Optional
 
@@ -263,6 +264,7 @@ class SoulLinkRelayServer:
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
         send_queue_size: int = DEFAULT_SEND_QUEUE_SIZE,
         rooms: frozenset[str] = frozenset(),
+        ssl_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -271,6 +273,7 @@ class SoulLinkRelayServer:
         self.close_timeout = close_timeout
         self.send_queue_size = max(1, int(send_queue_size))
         self.rooms = rooms
+        self.ssl_context = ssl_context
 
         self._server: Optional[asyncio.AbstractServer] = None
         self._rooms: dict[str, list[RelayClient]] = {}
@@ -303,13 +306,17 @@ class SoulLinkRelayServer:
             self._handle_connection,
             host=self.host,
             port=self.port,
+            ssl=self.ssl_context,
+            ssl_handshake_timeout=10.0 if self.ssl_context else None,
         )
         self._running = True
         logger.info(
-            "SoulLink Relay listening on %s:%d (max_room_size=%d)",
+            "SoulLink Relay listening on %s:%d (max_room_size=%d, rooms=%s, tls=%s)",
             self.host,
             self.bound_port,
             self.max_room_size,
+            len(self.rooms) or "any",
+            "on" if self.ssl_context else "off",
         )
 
     async def stop(self) -> None:
@@ -706,6 +713,13 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     args.close_timeout = relay_cfg.close_timeout
     args.send_queue_size = relay_cfg.send_queue_size
     args.rooms = relay_cfg.rooms
+    args.ssl_context = None
+    if relay_cfg.tls_cert is not None:
+        args.ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        try:
+            args.ssl_context.load_cert_chain(relay_cfg.tls_cert, relay_cfg.tls_key)
+        except OSError as exc:
+            parser.error(f"Cannot load relay.tls_cert/relay.tls_key: {exc}")
 
     try:
         args.max_room_size = validate_max_room_size(args.max_room_size)
@@ -725,6 +739,7 @@ async def _run_cli(args: argparse.Namespace) -> None:
         close_timeout=args.close_timeout,
         send_queue_size=args.send_queue_size,
         rooms=args.rooms,
+        ssl_context=args.ssl_context,
     )
     await server.start()
 

@@ -214,6 +214,8 @@ relay_port = 43399
                 ("rooms_not_a_list", '[relay]\nrooms = "johto-duo"\n'),
                 ("rooms_empty_code", '[relay]\nrooms = [" "]\n'),
                 ("rooms_code_too_long", '[relay]\nrooms = ["0123456789abcdef"]\n'),
+                ("tls_cert_without_key", '[relay]\ntls_cert = "cert.pem"\n'),
+                ("tls_key_without_cert", '[relay]\ntls_key = "key.pem"\n'),
                 ("bad_send_queue_size_top", "[relay]\nsend_queue_size = 2\n"),
                 ("bad_send_queue_size_nested", "[relay.timeouts]\nsend_queue_size = 2\n"),
                 ("inf_rx_stall_timeout", "[bridge.timeouts]\nrx_stall = inf\n"),
@@ -246,6 +248,17 @@ relay_port = 43399
             args = parse_relay_args(["--config", str(cfg_path)])
             self.assertEqual(args.rooms, {"johto-duo", "kanto"})
         self.assertEqual(parse_relay_args(["--no-config"]).rooms, frozenset())
+
+    def test_relay_tls_is_optional_and_unreadable_certificate_is_rejected(self) -> None:
+        self.assertIsNone(parse_relay_args(["--config", str(EXAMPLE_CONFIG_PATH)]).ssl_context)
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "tls.toml"
+            cfg_path.write_text(
+                '[relay]\ntls_cert = "/nonexistent/cert.pem"\ntls_key = "/nonexistent/key.pem"\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(SystemExit):
+                parse_relay_args(["--config", str(cfg_path)])
 
     def test_section_isolation_between_relay_and_bridge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -70,6 +70,8 @@ class RelayConfig:
     port: int = DEFAULT_RELAY_PORT
     max_room_size: int = DEFAULT_MAX_ROOM_SIZE
     rooms: frozenset[str] = frozenset()  # empty = any room
+    tls_cert: Optional[str] = None  # no certificate = plain TCP
+    tls_key: Optional[str] = None
     verbose: bool = False
     write_timeout: float = DEFAULT_RELAY_WRITE_TIMEOUT
     close_timeout: float = DEFAULT_RELAY_CLOSE_TIMEOUT
@@ -183,6 +185,8 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
                 "port",
                 "max_room_size",
                 "rooms",
+                "tls_cert",
+                "tls_key",
                 "verbose",
                 "write_timeout",
                 "close_timeout",
@@ -207,6 +211,12 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
         )
     if "rooms" in raw:
         cfg.rooms = _parse_rooms(raw["rooms"], "relay.rooms")
+    if "tls_cert" in raw:
+        cfg.tls_cert = _expect_str(raw["tls_cert"], "relay.tls_cert").strip() or None
+    if "tls_key" in raw:
+        cfg.tls_key = _expect_str(raw["tls_key"], "relay.tls_key").strip() or None
+    if (cfg.tls_cert is None) != (cfg.tls_key is None):
+        raise ConfigError("Set both 'relay.tls_cert' and 'relay.tls_key', or neither")
     if "verbose" in raw:
         cfg.verbose = _expect_bool(raw["verbose"], "relay.verbose")
     if "write_timeout" in raw:
