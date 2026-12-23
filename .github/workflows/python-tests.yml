@@ -1,0 +1,20 @@
+name: Python tests
+
+on:
+  pull_request:  # opened, reopened, and new commits pushed to the PR
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      # without lua some end-to-end tests are silently skipped
+      - run: sudo apt-get update && sudo apt-get install -y lua5.4
+      - run: python -m unittest discover -s tools/soullink
+      - run: python -m unittest discover -s tools/progress
