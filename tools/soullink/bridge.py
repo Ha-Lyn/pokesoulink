@@ -23,6 +23,7 @@ import mmap
 import os
 from pathlib import Path
 import signal
+import ssl
 import struct
 import sys
 import time
@@ -82,7 +83,7 @@ try:
         unpack_packet,
         validate_room_code,
     )
-    from .relay_server import read_framed_packet
+    from .relay_server import enable_dead_peer_detection, read_framed_packet
 except ImportError:
     from config import ConfigError, load_config  # type: ignore[no-redef]
     from protocol import (  # type: ignore[no-redef]
@@ -137,7 +138,7 @@ except ImportError:
         unpack_packet,
         validate_room_code,
     )
-    from relay_server import read_framed_packet  # type: ignore[no-redef]
+    from relay_server import enable_dead_peer_detection, read_framed_packet  # type: ignore[no-redef]
 
 logger = logging.getLogger("soullink.bridge")
 
@@ -771,8 +772,10 @@ class SoulLinkBridge:
         linked_encounters: bool = False,
         delete_extra_route_catches: bool = False,
         linked_party: bool = False,
+        ssl_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.backend = backend
+        self.ssl_context = ssl_context
         self.relay_host = relay_host
         self.relay_port = relay_port
         self.room = validate_room_code(room) if room is not None else None
@@ -1383,12 +1386,14 @@ class SoulLinkBridge:
             try:
                 logger.info("Connecting to relay %s:%d...", self.relay_host, self.relay_port)
                 reader, writer = await asyncio.wait_for(
-                    asyncio.open_connection(self.relay_host, self.relay_port),
+                    asyncio.open_connection(
+                        self.relay_host, self.relay_port, ssl=self.ssl_context
+                    ),
                     timeout=5.0,
                 )
+                enable_dead_peer_detection(writer)
                 self._reader = reader
                 self._writer = writer
-                backoff = self.reconnect_base
                 connected_this_attempt = True
                 logger.info("Connected to relay %s:%d", self.relay_host, self.relay_port)
 
@@ -1439,6 +1444,16 @@ class SoulLinkBridge:
                             self._relay_connected = bool(status.connected_to_relay)
                             self._partner_online = bool(status.partner_online)
                             self._sync_bridge_flags()
+                            if status.connected_to_relay:
+                                # Only an accepted room ends the backoff; a refused
+                                # bridge would otherwise retry at full speed forever.
+                                backoff = self.reconnect_base
+                            elif status.peer_count:
+                                logger.warning("Relay refused the connection: the room is full")
+                            else:
+                                logger.warning(
+                                    "Relay refused the connection: this room code is not allowed there"
+                                )
                         except ProtocolError:
                             pass
 
@@ -1571,7 +1586,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--relay",
         default=None,
-        help="Relay server host:port (default: 127.0.0.1:43383)",
+        help="Relay server host:port, or tls://host:port for a relay with a certificate (default: 127.0.0.1:43383)",
     )
     parser.add_argument(
         "--room",
@@ -1697,7 +1712,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
 async def _run_cli(args: argparse.Namespace) -> None:
     if args.config:
         logger.info("Loaded configuration from %s", args.config)
-    relay_host, relay_port = parse_relay_endpoint(args.relay)
+    ssl_context = ssl.create_default_context() if args.relay.startswith("tls://") else None
+    relay_host, relay_port = parse_relay_endpoint(args.relay.removeprefix("tls://"))
     if args.backend == "mmap":
         backend: MailboxBackend = MmapFileBackend(args.mmap_file)
     else:
@@ -1724,6 +1740,7 @@ async def _run_cli(args: argparse.Namespace) -> None:
         linked_encounters=args.linked_encounters,
         delete_extra_route_catches=args.delete_extra_route_catches,
         linked_party=args.linked_party,
+        ssl_context=ssl_context,
     )
     await bridge.start()
 

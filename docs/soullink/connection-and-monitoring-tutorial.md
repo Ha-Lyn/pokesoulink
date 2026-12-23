@@ -57,7 +57,7 @@ Under the hood:
 
 ## Step 1 — Start the TCP Mini Relay
 
-Pick **one machine reachable by both PCs** (prefer the same LAN or a private mesh VPN like **Tailscale** / **ZeroTier**; if hosted on a VPS, restrict access by player IP or an SSH tunnel) and run:
+Pick **one machine reachable by both PCs** (same LAN, a private network like **Tailscale** / **ZeroTier**, or a public server) and run:
 
 ```bash
 python3 tools/soullink/relay_server.py --host 0.0.0.0 --port 43383
@@ -72,10 +72,65 @@ Available flags:
 | `--max-room-size` | `2` | Maximum simultaneous peers per room |
 | `-v` / `--verbose` | off | Verbose logging of connections, rooms, and packets |
 
-> **Security & networking tips:** The mini relay has **no built-in authentication** — do **not** expose TCP port `43383` openly to the public internet (avoid wide-open rules like `ufw allow 43383/tcp`).
-> - **Same LAN:** use the relay host's local IP (e.g. `192.168.1.50:43383`).
-> - **Over the internet without port forwarding (recommended):** connect PC A and PC B on a private **Tailscale** or **ZeroTier** mesh VPN and use the relay host's virtual IP.
-> - **VPS (restricted access):** if hosting on a VPS, restrict firewall rules strictly to the two players' IPs (`ufw allow from <PLAYER_IP> to any port 43383 proto tcp`), or bind the relay to loopback (`--host 127.0.0.1`) and forward over an SSH tunnel on each PC (`ssh -L 43383:127.0.0.1:43383 user@vps`, then pass `--relay 127.0.0.1:43383`).
+> **Which setup to pick:**
+> - **Same LAN:** use the relay host's local IP (e.g. `192.168.1.50:43383`). No extra configuration.
+> - **Self-hosted over the internet:** connect both PCs on a private **Tailscale** or **ZeroTier** network and use the relay host's virtual IP. No open ports and no certificate needed.
+> - **Public server (VPS) or a forwarded router port:** follow the section below. Never open the port to the internet without setting `rooms`: by default the relay accepts any room.
+
+### Hosting the relay on a public Linux server
+
+Neither player hosts anything: both bridges connect out to the server. It needs Python 3.11+ and systemd 247+ (Debian 12, Ubuntu 24.04 or newer).
+
+```bash
+# From this repository: copy the relay (it needs only these files)
+ssh root@VPS 'mkdir -p /opt/soullink /etc/soullink'
+scp tools/soullink/{relay_server,config,protocol}.py root@VPS:/opt/soullink/
+scp tools/soullink/soullink-relay.service root@VPS:/etc/systemd/system/
+
+# Generate a random room code (15 characters)
+python3 -c "import secrets; print(secrets.token_urlsafe(11))"
+```
+
+On the server, create `/etc/soullink/soullink.toml`. The room code is the password, so share it only with your partner:
+
+```toml
+[relay]
+rooms = ["YOUR_ROOM_CODE"]
+```
+
+Then, on the server:
+
+```bash
+chmod 600 /etc/soullink/soullink.toml
+ufw allow 43383/tcp
+systemctl daemon-reload
+systemctl enable --now soullink-relay
+journalctl -u soullink-relay -f
+```
+
+Both players connect with `--relay <VPS_IP>:43383 --room=YOUR_ROOM_CODE` (keep the `=`: a generated code can start with `-`). The bridge's terminal output and the `--state-file` JSON can contain the room code: hide them on stream.
+
+#### Optional: encrypt with TLS
+
+Without a certificate everything works, but traffic (including the room code) crosses the internet unencrypted. If you have a domain pointing at the server:
+
+1. Issue a certificate, e.g. `certbot certonly --standalone -d soullink.example.com` (port 80 must be reachable).
+2. Uncomment the two `LoadCredential` lines in the service file, using your domain, and add to `[relay]` in the TOML:
+
+   ```toml
+   tls_cert = "/run/credentials/soullink-relay.service/cert.pem"
+   tls_key = "/run/credentials/soullink-relay.service/key.pem"
+   ```
+
+3. Run `systemctl daemon-reload && systemctl restart soullink-relay`. The relay reads the certificate only at startup, so save a restart hook for renewals (this renews once now and remembers the hook):
+
+   ```bash
+   certbot renew --force-renewal --deploy-hook "systemctl restart soullink-relay"
+   ```
+
+4. Both players switch to `--relay tls://soullink.example.com:43383`. A relay with TLS on no longer accepts plain `host:port` connections.
+
+Without a domain, a self-signed certificate also works if each player sets the `SSL_CERT_FILE` environment variable to a copy of the certificate, and it lists the server address as a `subjectAltName`.
 
 ---
 
@@ -367,6 +422,8 @@ The ROM only loads the chunk when the `Local TID` stored in it is zero or matche
 | `bridge.py` stays on `Waiting for emulator...` on Linux | `ptrace_scope=1` blocking `/proc/<pid>/mem` or non-matching process name | Check `ps aux \| grep -iE 'melonds\|desmume'`, pass `--pid <PID>`, run `sudo sysctl -w kernel.yama.ptrace_scope=0`, or switch to `--backend mmap` + `emu_bridge.lua` |
 | `Invalid --room: Room code length ... exceeds maximum of 15` | Room code longer than 15 ASCII characters | Use at most 15 ASCII characters (e.g. `johto-duo`) |
 | One player joins and the other disconnects immediately | Both loaded a clone of the exact same save (`trainerId` collision) | Use saves with distinct `Trainer ID`s on each instance |
+| `Relay refused the connection: this room code is not allowed there` | The relay sets `rooms` and `--room` is not on that list | Use the exact room code configured on the relay |
+| Bridge connects and drops repeatedly, or logs a certificate/SSL error | Only one side is using TLS, or the certificate is not trusted | Use `tls://` only when the relay has `tls_cert` set, with the hostname the certificate was issued for |
 | `partnerOnline=0` even though both are running | Mismatched `--room` between PC A and PC B, or TCP port `43383` blocked | Verify identical `--room` on both PCs and test reachability with `nc -zv <RELAY_IP> 43383` |
 | Emulator is running, but `SLMBOX01` is never found | Emulator loaded a vanilla ROM instead of this repo's built ROM | Open `build/heartgold.us/pokeheartgold.us.nds` built from this branch |
 

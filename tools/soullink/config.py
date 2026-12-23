@@ -69,6 +69,9 @@ class RelayConfig:
     host: str = DEFAULT_RELAY_HOST
     port: int = DEFAULT_RELAY_PORT
     max_room_size: int = DEFAULT_MAX_ROOM_SIZE
+    rooms: frozenset[str] = frozenset()  # empty = any room
+    tls_cert: Optional[str] = None  # no certificate = plain TCP
+    tls_key: Optional[str] = None
     verbose: bool = False
     write_timeout: float = DEFAULT_RELAY_WRITE_TIMEOUT
     close_timeout: float = DEFAULT_RELAY_CLOSE_TIMEOUT
@@ -156,6 +159,23 @@ def _expect_float(value: Any, key: str, *, min_exclusive: Optional[float] = None
     return parsed
 
 
+def _parse_rooms(value: Any, key: str) -> frozenset[str]:
+    if not isinstance(value, list):
+        raise ConfigError(f"'{key}' must be a list of room codes")
+    rooms = set()
+    for item in value:
+        try:
+            room = validate_room_code(_expect_str(item, key))
+        except ConfigError:
+            raise
+        except ValueError as exc:
+            raise ConfigError(f"Invalid '{key}': {exc}") from exc
+        if not room:
+            raise ConfigError(f"'{key}' cannot contain an empty room code")
+        rooms.add(room)
+    return frozenset(rooms)
+
+
 def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
     _check_allowed_keys(
         raw,
@@ -164,6 +184,9 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
                 "host",
                 "port",
                 "max_room_size",
+                "rooms",
+                "tls_cert",
+                "tls_key",
                 "verbose",
                 "write_timeout",
                 "close_timeout",
@@ -186,6 +209,14 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
         cfg.max_room_size = _expect_int(
             raw["max_room_size"], "relay.max_room_size", min_value=MIN_MAX_ROOM_SIZE
         )
+    if "rooms" in raw:
+        cfg.rooms = _parse_rooms(raw["rooms"], "relay.rooms")
+    if "tls_cert" in raw:
+        cfg.tls_cert = _expect_str(raw["tls_cert"], "relay.tls_cert").strip() or None
+    if "tls_key" in raw:
+        cfg.tls_key = _expect_str(raw["tls_key"], "relay.tls_key").strip() or None
+    if (cfg.tls_cert is None) != (cfg.tls_key is None):
+        raise ConfigError("Set both 'relay.tls_cert' and 'relay.tls_key', or neither")
     if "verbose" in raw:
         cfg.verbose = _expect_bool(raw["verbose"], "relay.verbose")
     if "write_timeout" in raw:
@@ -271,6 +302,8 @@ def _parse_bridge_section(raw: Mapping[str, Any]) -> BridgeConfig:
             host = _expect_str(raw["relay_host"], "bridge.relay_host").strip()
             if not host:
                 raise ConfigError("'bridge.relay_host' cannot be empty")
+            if "://" in host:
+                raise ConfigError("'bridge.relay_host' takes a bare host; for TLS use bridge.relay = \"tls://host:port\"")
         if "relay_port" in raw:
             port = _expect_int(raw["relay_port"], "bridge.relay_port", min_value=1, max_value=65535)
         cfg.relay = _format_relay_endpoint(host, port)

@@ -21,6 +21,7 @@ Ferramentas de PC (100% biblioteca padrão do Python 3, **zero dependências pip
 | `protocol.py` | Codec binário do protocolo (little-endian) e layout exato da `SoulLinkMailbox` (8288 bytes), espelhando as structs C da ROM byte-a-byte. |
 | `config.py` | Carregador e validador de configuração unificada em TOML (`soullink.toml`), usando apenas `tomllib` da stdlib. |
 | `soullink.example.toml` | Modelo documentado de configuração TOML para o `relay_server.py` e o `bridge.py`. |
+| `soullink-relay.service` | Unit do systemd para hospedar o relay em um servidor Linux. |
 | `relay_server.py` | Mini Relay TCP leve (`asyncio`) baseado em salas (estilo Anchor), com suporte a reconexão automática pelo mesmo `trainerId` e limite de peers por sala. |
 | `bridge.py` | Bridge de PC que conecta a RAM Mailbox do emulador ao Mini Relay TCP, com reconexão exponencial, live inspector (`--inspect`) e espelho JSON opcional (`--state-file`). |
 | `emu_bridge.lua` | Script Lua leve para **BizHawk** e **DeSmuME** que espelha a `SoulLinkMailbox` da Main RAM ARM9 para um arquivo compartilhado usado por `bridge.py --backend mmap`. |
@@ -66,6 +67,12 @@ Opções principais:
 - `--port`: porta TCP (padrão: `43383`)
 - `--max-room-size`: máximo de jogadores por sala (padrão: `2`)
 - `-v / --verbose`: logs detalhados de conexão
+
+Opções apenas no TOML, em `[relay]`:
+- `rooms`: salas permitidas; o código da sala funciona como senha. **Defina sempre que o relay estiver acessível pela internet** (padrão: aceita qualquer sala).
+- `tls_cert` / `tls_key`: TLS **opcional**; sem eles o relay usa TCP puro. Com eles, os bridges conectam com `--relay tls://dominio:43383`.
+
+Para hospedar em uma VPS, veja [o tutorial](../../docs/soullink/tutorial-conexao-e-monitoramento.md#hospedar-o-relay-em-um-servidor-linux-público).
 
 ---
 

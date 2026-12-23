@@ -19,6 +19,8 @@ import asyncio
 from dataclasses import dataclass, field
 import logging
 import signal
+import socket
+import ssl
 import sys
 from typing import Optional
 
@@ -76,6 +78,7 @@ DEFAULT_MAX_ROOM_SIZE = 2
 DEFAULT_SEND_QUEUE_SIZE = 256
 DEFAULT_WRITE_TIMEOUT = 10.0
 DEFAULT_CLOSE_TIMEOUT = 1.0
+MAX_CONNECTIONS = 256
 
 
 def validate_max_room_size(max_room_size: int) -> int:
@@ -192,6 +195,32 @@ class RelayClient:
                     pass
 
 
+def enable_dead_peer_detection(writer: asyncio.StreamWriter) -> None:
+    """Make the OS close the socket about 30s after the other side silently vanishes.
+
+    Uses TCP probes instead of an idle timeout, which would drop players who
+    pause the emulator. Keepalive covers an idle socket; TCP_USER_TIMEOUT covers
+    one with unacknowledged data, where keepalive does not run.
+    """
+    # shortcut: TCP_USER_TIMEOUT is Linux-only; elsewhere the OS retransmission limit applies
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for name, value in (
+            ("TCP_KEEPIDLE", 15),
+            ("TCP_KEEPALIVE", 15),  # macOS name for TCP_KEEPIDLE
+            ("TCP_KEEPINTVL", 5),
+            ("TCP_KEEPCNT", 3),
+            ("TCP_USER_TIMEOUT", 30_000),
+        ):
+            if hasattr(socket, name):
+                sock.setsockopt(socket.IPPROTO_TCP, getattr(socket, name), value)
+    except OSError as exc:
+        logger.debug("Could not enable dead peer detection: %s", exc)
+
+
 async def read_framed_packet(
     reader: asyncio.StreamReader,
 ) -> Optional[tuple[SoulLinkPacketHeader, bytes, bytes]]:
@@ -234,6 +263,8 @@ class SoulLinkRelayServer:
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
         send_queue_size: int = DEFAULT_SEND_QUEUE_SIZE,
+        rooms: frozenset[str] = frozenset(),
+        ssl_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -241,6 +272,8 @@ class SoulLinkRelayServer:
         self.write_timeout = write_timeout
         self.close_timeout = close_timeout
         self.send_queue_size = max(1, int(send_queue_size))
+        self.rooms = rooms
+        self.ssl_context = ssl_context
 
         self._server: Optional[asyncio.AbstractServer] = None
         self._rooms: dict[str, list[RelayClient]] = {}
@@ -276,10 +309,12 @@ class SoulLinkRelayServer:
         )
         self._running = True
         logger.info(
-            "SoulLink Relay listening on %s:%d (max_room_size=%d)",
+            "SoulLink Relay listening on %s:%d (max_room_size=%d, rooms=%s, tls=%s)",
             self.host,
             self.bound_port,
             self.max_room_size,
+            len(self.rooms) or "any",
+            "on" if self.ssl_context else "off",
         )
 
     async def stop(self) -> None:
@@ -318,11 +353,25 @@ class SoulLinkRelayServer:
         async with self._server:
             await self._server.serve_forever()
 
+    def _make_room_for_connection(self) -> bool:
+        """At the cap, drop the oldest client that has not joined a room; never drop a player."""
+        open_clients = [c for c in self._clients if not c.closed]
+        if len(open_clients) < MAX_CONNECTIONS:
+            return True
+        waiting = [c for c in open_clients if c.room_code is None]
+        if not waiting:
+            return False
+        min(waiting, key=lambda c: c.client_id).request_close(abort=True)
+        return True
+
     def _handle_connection(
         self,
         reader: asyncio.StreamReader,
         writer: asyncio.StreamWriter,
     ) -> None:
+        if self.ssl_context is not None:
+            # Leave the client's first TLS bytes in the socket until start_tls reads them.
+            writer.transport.pause_reading()
         task = asyncio.create_task(self._client_loop(reader, writer))
         self._client_tasks.add(task)
         task.add_done_callback(self._client_tasks.discard)
@@ -378,6 +427,22 @@ class SoulLinkRelayServer:
         trainer_id = handshake.trainer_id
         trainer_name = decode_trainer_name(handshake.trainer_name)
 
+        if self.rooms and room_code not in self.rooms:
+            logger.warning(
+                "Rejecting client #%d (%s): room is not in the relay's allowed rooms",
+                client.client_id,
+                client.peer_addr,
+            )
+            # peer_count=0 tells the bridge "room not allowed"; a full room reports >= 2.
+            client.enqueue(
+                pack_packet(
+                    RelayStatusPayload(connected_to_relay=0, partner_online=0, peer_count=0),
+                    pkt_type=SL_PKT_RELAY_STATUS,
+                    seq=client.next_status_seq(),
+                )
+            )
+            return False
+
         # Already in the same room? Just update metadata and forward the handshake.
         if client.room_code == room_code:
             client.trainer_id = trainer_id
@@ -397,8 +462,7 @@ class SoulLinkRelayServer:
             stale_peers = [p for p in peers if p.trainer_id == trainer_id and p is not client]
             for stale in stale_peers:
                 logger.info(
-                    "Room '%s': replacing stale client #%d (tid=0x%08X) with client #%d",
-                    room_code,
+                    "Replacing stale client #%d (tid=0x%08X) with client #%d",
                     stale.client_id,
                     trainer_id,
                     client.client_id,
@@ -411,8 +475,7 @@ class SoulLinkRelayServer:
 
         if len(peers) >= self.max_room_size:
             logger.warning(
-                "Room '%s' is full (%d/%d); rejecting client #%d (%s)",
-                room_code,
+                "Room is full (%d/%d); rejecting client #%d (%s)",
                 len(peers),
                 self.max_room_size,
                 client.client_id,
@@ -456,9 +519,9 @@ class SoulLinkRelayServer:
         client.trainer_name = trainer_name
         peers.append(client)
 
+        # The room code is the relay's password: never log it.
         logger.info(
-            "Room '%s': client #%d joined (trainer='%s', tid=0x%08X, peers=%d/%d)",
-            room_code,
+            "Client #%d joined its room (trainer='%s', tid=0x%08X, peers=%d/%d)",
             client.client_id,
             trainer_name or "<unnamed>",
             trainer_id,
@@ -490,8 +553,7 @@ class SoulLinkRelayServer:
         if client in peers:
             peers.remove(client)
             logger.info(
-                "Room '%s': client #%d left (remaining=%d)",
-                room_code,
+                "Client #%d left its room (remaining=%d)",
                 client.client_id,
                 len(peers),
             )
@@ -507,6 +569,11 @@ class SoulLinkRelayServer:
     ) -> None:
         peername = writer.get_extra_info("peername")
         peer_addr = f"{peername[0]}:{peername[1]}" if peername else "unknown"
+        if not self._make_room_for_connection():
+            logger.warning("Connection limit (%d) reached; refusing %s", MAX_CONNECTIONS, peer_addr)
+            writer.transport.abort()
+            return
+        enable_dead_peer_detection(writer)
         cid = self._next_client_id
         self._next_client_id += 1
 
@@ -522,6 +589,10 @@ class SoulLinkRelayServer:
         logger.debug("Client #%d connected from %s", cid, peer_addr)
 
         try:
+            if self.ssl_context is not None:
+                # Not start_server(ssl=...): that hides sockets from the connection
+                # cap until their handshake ends.
+                await writer.start_tls(self.ssl_context, ssl_handshake_timeout=10.0)
             while not client.closed and not client.replaced:
                 result = await read_framed_packet(reader)
                 if result is None or client.closed or client.replaced:
@@ -556,8 +627,8 @@ class SoulLinkRelayServer:
                     break
         except ProtocolError as exc:
             logger.warning("Client #%d (%s) protocol error: %s", cid, peer_addr, exc)
-        except (ConnectionError, OSError, asyncio.CancelledError):
-            pass
+        except (ConnectionError, OSError, asyncio.CancelledError) as exc:
+            logger.debug("Client #%d (%s) connection ended: %r", cid, peer_addr, exc)
         finally:
             if not client.replaced:
                 self._remove_from_room(client, notify=True)
@@ -643,6 +714,14 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     args.write_timeout = relay_cfg.write_timeout
     args.close_timeout = relay_cfg.close_timeout
     args.send_queue_size = relay_cfg.send_queue_size
+    args.rooms = relay_cfg.rooms
+    args.ssl_context = None
+    if relay_cfg.tls_cert is not None:
+        args.ssl_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        try:
+            args.ssl_context.load_cert_chain(relay_cfg.tls_cert, relay_cfg.tls_key)
+        except OSError as exc:
+            parser.error(f"Cannot load relay.tls_cert/relay.tls_key: {exc}")
 
     try:
         args.max_room_size = validate_max_room_size(args.max_room_size)
@@ -661,6 +740,8 @@ async def _run_cli(args: argparse.Namespace) -> None:
         write_timeout=args.write_timeout,
         close_timeout=args.close_timeout,
         send_queue_size=args.send_queue_size,
+        rooms=args.rooms,
+        ssl_context=args.ssl_context,
     )
     await server.start()
 

@@ -17,8 +17,11 @@ import mmap
 import os
 from pathlib import Path
 import shutil
+import socket
+import ssl
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from typing import Callable, Optional
@@ -1789,6 +1792,165 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
 
+    async def test_relay_rooms_allowlist_rejects_unlisted_and_empty_rooms(self) -> None:
+        async with SoulLinkRelayServer(
+            host="127.0.0.1", port=0, rooms=frozenset({"secret-room"})
+        ) as relay:
+            for room, accepted in (("secret-room", 1), ("other-room", 0), ("", 0)):
+                with self.subTest(room=room):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", relay.bound_port)
+                    try:
+                        writer.write(pack_packet(HandshakePayload(trainer_id=1, room_code=room), seq=1))
+                        raw = await asyncio.wait_for(
+                            reader.readexactly(SL_PKT_HEADER_SIZE + SL_RELAY_STATUS_SIZE), timeout=1.0
+                        )
+                        _, status = unpack_packet(raw)
+                        self.assertEqual(status.connected_to_relay, accepted)
+                        self.assertEqual(status.peer_count, accepted)
+                        if not accepted:
+                            self.assertEqual(await asyncio.wait_for(reader.read(), timeout=1.0), b"")
+                    finally:
+                        writer.close()
+
+    async def test_relay_logs_never_contain_the_room_code(self) -> None:
+        with self.assertLogs("soullink.relay", "DEBUG") as logs:
+            async with SoulLinkRelayServer(host="127.0.0.1", port=0) as relay:
+                writers = []
+                # Join, second player, room full, stale replacement; closing covers leaving.
+                for trainer_id in (1, 2, 3, 1):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", relay.bound_port)
+                    writers.append(writer)
+                    writer.write(
+                        pack_packet(HandshakePayload(trainer_id=trainer_id, room_code="secret-room"), seq=1)
+                    )
+                    await asyncio.wait_for(reader.readexactly(SL_PKT_HEADER_SIZE), timeout=1.0)
+                for writer in writers:
+                    writer.close()
+                await tick_until([], lambda: not relay.rooms_snapshot)
+        output = "\n".join(logs.output)
+        for event in ("joined", "Room is full", "Replacing stale", "left"):
+            self.assertIn(event, output)
+        self.assertNotIn("secret-room", output)
+
+    async def test_relay_connection_cap_drops_waiting_clients_but_never_players(self) -> None:
+        async def connect(trainer_id: int = 0):
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            self.addCleanup(writer.close)
+            if trainer_id:
+                writer.write(pack_packet(HandshakePayload(trainer_id=trainer_id, room_code="cap"), seq=1))
+                await asyncio.wait_for(reader.readexactly(SL_PKT_HEADER_SIZE), timeout=1.0)
+            return reader, writer
+
+        async def assert_dropped(reader: asyncio.StreamReader) -> None:
+            try:
+                self.assertEqual(await asyncio.wait_for(reader.read(), timeout=1.0), b"")
+            except ConnectionError:
+                pass
+
+        with mock.patch.object(sys.modules[SoulLinkRelayServer.__module__], "MAX_CONNECTIONS", 2):
+            await connect(1)
+            waiting_reader, _ = await connect()
+            await connect(2)
+            await assert_dropped(waiting_reader)
+            self.assertEqual(self.server.rooms_snapshot, {"cap": 2})
+
+            refused_reader, _ = await connect()
+            await assert_dropped(refused_reader)
+            self.assertEqual(self.server.rooms_snapshot, {"cap": 2})
+
+    async def test_dead_peer_detection_enabled_on_both_ends(self) -> None:
+        rom_a, rom_b, bridge_a, _ = self._make_pair()
+        try:
+            await bridge_a.start()
+            for _ in range(200):
+                if bridge_a._writer is not None and self.server._clients:
+                    break
+                await asyncio.sleep(0.01)
+            relay_client = next(iter(self.server._clients))
+            for writer in (bridge_a._writer, relay_client.writer):
+                sock = writer.get_extra_info("socket")
+                self.assertNotEqual(sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE), 0)
+                self.assertEqual(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT), 3)
+        finally:
+            await bridge_a.stop()
+            rom_a.close()
+            rom_b.close()
+
+    @unittest.skipUnless(shutil.which("openssl"), "needs the openssl CLI to create a certificate")
+    async def test_bridges_sync_over_tls_and_untrusted_certificate_is_refused(self) -> None:
+        cert, key = self.tmp / "cert.pem", self.tmp / "key.pem"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                "-subj", "/CN=soullink-test", "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", str(key), "-out", str(cert),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        server_context.load_cert_chain(cert, key)
+        async with SoulLinkRelayServer(host="127.0.0.1", port=0, ssl_context=server_context) as relay:
+            rom_a, rom_b, bridge_a, bridge_b = self._make_pair(room="tls-room")
+            bridge_a.relay_port = bridge_b.relay_port = relay.bound_port
+            bridge_a.ssl_context = ssl.create_default_context(cafile=str(cert))
+            bridge_b.ssl_context = ssl.create_default_context()  # does not trust the certificate
+            try:
+                await bridge_a.start()
+                await bridge_b.start()
+                await tick_until([rom_a, rom_b], lambda: rom_a.relay_connected and relay.rooms_snapshot)
+                await asyncio.sleep(0.3)
+                self.assertFalse(bridge_b.relay_connected)
+                self.assertEqual(relay.rooms_snapshot.get("tls-room"), 1)
+
+                # Sockets that never start the TLS handshake count towards the cap.
+                await bridge_b.stop()
+                with mock.patch.object(sys.modules[SoulLinkRelayServer.__module__], "MAX_CONNECTIONS", 3):
+                    silent = [
+                        await asyncio.open_connection("127.0.0.1", relay.bound_port) for _ in range(6)
+                    ]
+                    await tick_until(
+                        [rom_a, rom_b],
+                        lambda: len([c for c in relay._clients if not c.closed]) == 3,
+                    )
+                    self.assertEqual(relay.rooms_snapshot.get("tls-room"), 1)
+                    for _, writer in silent:
+                        writer.close()
+                await bridge_b.start()
+
+                bridge_b.ssl_context = bridge_a.ssl_context
+                await tick_until(
+                    [rom_a, rom_b],
+                    lambda: rom_a.partner_trainer_id == rom_b.trainer_id
+                    and rom_b.partner_trainer_id == rom_a.trainer_id,
+                )
+            finally:
+                await bridge_a.stop()
+                await bridge_b.stop()
+                rom_a.close()
+                rom_b.close()
+
+    async def test_refused_bridge_logs_reason_and_backs_off(self) -> None:
+        async with SoulLinkRelayServer(
+            host="127.0.0.1", port=0, rooms=frozenset({"secret-room"})
+        ) as relay:
+            rom_a, rom_b, bridge_a, _ = self._make_pair(room="wrong-room")
+            bridge_a.relay_port = relay.bound_port
+            bridge_a.reconnect_max = 10.0
+            try:
+                with self.assertLogs("soullink.bridge", "INFO") as logs:
+                    await bridge_a.start()
+                    # The delay doubles only if a refusal does not reset it.
+                    await tick_until(
+                        [rom_a],
+                        lambda: any("Reconnecting to relay in 0.40s" in line for line in logs.output),
+                    )
+                self.assertTrue(any("room code is not allowed" in line for line in logs.output))
+            finally:
+                await bridge_a.stop()
+                rom_a.close()
+                rom_b.close()
+
     async def test_unwritable_state_file_does_not_drop_frames_or_break_loops(self) -> None:
         """Thread #10: --state-file I/O errors never drop frames or terminate bridge loops."""
         # Create a regular file where the state-file's parent directory would be -> mkdir raises OSError
@@ -1998,6 +2160,9 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 self._hang_drain: asyncio.Future[None] = loop.create_future()
                 self._hang_close: asyncio.Future[None] = loop.create_future()
 
+            def get_extra_info(self, name: str, default=None):
+                return default
+
             def is_closing(self) -> bool:
                 return self.closed
 
@@ -2078,7 +2243,7 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             eof_reader = asyncio.StreamReader()
             eof_reader.feed_eof()
 
-            async def _fake_open_connection(_host: str, _port: int):
+            async def _fake_open_connection(_host: str, _port: int, **_kwargs):
                 bridge_a._stop_event.set()
                 return eof_reader, stalled_close_writer
 

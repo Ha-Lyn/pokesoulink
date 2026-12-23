@@ -1,0 +1,21 @@
+# SoulLink relay on a Linux server (systemd 247+, Python 3.11+).
+# Setup steps: docs/soullink/connection-and-monitoring-tutorial.md
+[Unit]
+Description=PokeSoulLink relay
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+# Credentials are read as root, so the config (room codes) and the TLS key can stay root-only.
+LoadCredential=soullink.toml:/etc/soullink/soullink.toml
+# Optional TLS: uncomment both, with your domain.
+#LoadCredential=cert.pem:/etc/letsencrypt/live/soullink.example.com/fullchain.pem
+#LoadCredential=key.pem:/etc/letsencrypt/live/soullink.example.com/privkey.pem
+ExecStart=/usr/bin/python3 /opt/soullink/relay_server.py --config ${CREDENTIALS_DIRECTORY}/soullink.toml
+DynamicUser=yes
+ProtectHome=yes
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

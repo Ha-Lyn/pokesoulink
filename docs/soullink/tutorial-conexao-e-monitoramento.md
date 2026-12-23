@@ -57,7 +57,7 @@ Por baixo dos panos:
 
 ## Passo 1 — Subir o Mini Relay TCP
 
-Escolha **uma máquina acessível pelos dois PCs** (preferencialmente na mesma LAN ou em uma rede privada como **Tailscale** / **ZeroTier**; se usar uma VPS, restrinja o acesso por IP ou túnel SSH) e execute:
+Escolha **uma máquina acessível pelos dois PCs** (mesma LAN, rede privada como **Tailscale** / **ZeroTier**, ou um servidor público) e execute:
 
 ```bash
 python3 tools/soullink/relay_server.py --host 0.0.0.0 --port 43383
@@ -72,10 +72,65 @@ Opções disponíveis:
 | `--max-room-size` | `2` | Máximo de jogadores simultâneos por sala |
 | `-v` / `--verbose` | desligado | Logs detalhados de conexões, salas e pacotes |
 
-> **Segurança e dica de rede:** O mini relay **não possui autenticação embutida** — **não** exponha a porta `43383` abertamente para toda a internet (evite regras globais como `ufw allow 43383/tcp`).
-> - **Mesma rede local (LAN):** use o IP local da máquina do relay (ex.: `192.168.1.50:43383`).
-> - **Internet sem abrir porta no roteador (recomendado):** coloque PC A e PC B na mesma rede privada **Tailscale** ou **ZeroTier** e use o IP virtual do host do relay.
-> - **VPS (acesso restrito):** se hospedar em uma VPS, libere a porta apenas para os IPs dos dois jogadores (`ufw allow from <PLAYER_IP> to any port 43383 proto tcp`), ou rode o relay apenas em loopback (`--host 127.0.0.1`) e encaminhe a porta via túnel SSH em cada PC (`ssh -L 43383:127.0.0.1:43383 user@vps`, apontando o `--relay` para `127.0.0.1:43383`).
+> **Qual configuração escolher:**
+> - **Mesma rede local (LAN):** use o IP local da máquina do relay (ex.: `192.168.1.50:43383`). Nenhuma configuração extra.
+> - **Hospedando você mesmo pela internet:** coloque os dois PCs na mesma rede privada **Tailscale** ou **ZeroTier** e use o IP virtual do host do relay. Não precisa abrir portas nem de certificado.
+> - **Servidor público (VPS) ou porta aberta no roteador:** siga a seção abaixo. Nunca abra a porta para a internet sem definir `rooms`: por padrão, o relay aceita qualquer sala.
+
+### Hospedar o relay em um servidor Linux público
+
+Nenhum dos jogadores hospeda nada: os dois bridges se conectam ao servidor. Ele precisa de Python 3.11+ e systemd 247+ (Debian 12, Ubuntu 24.04 ou mais novo).
+
+```bash
+# A partir deste repositório: copie o relay (só precisa destes arquivos)
+ssh root@VPS 'mkdir -p /opt/soullink /etc/soullink'
+scp tools/soullink/{relay_server,config,protocol}.py root@VPS:/opt/soullink/
+scp tools/soullink/soullink-relay.service root@VPS:/etc/systemd/system/
+
+# Gere um código de sala aleatório (15 caracteres)
+python3 -c "import secrets; print(secrets.token_urlsafe(11))"
+```
+
+No servidor, crie `/etc/soullink/soullink.toml`. O código da sala é a senha, então compartilhe apenas com o seu parceiro:
+
+```toml
+[relay]
+rooms = ["SEU_CODIGO_DE_SALA"]
+```
+
+Depois, no servidor:
+
+```bash
+chmod 600 /etc/soullink/soullink.toml
+ufw allow 43383/tcp
+systemctl daemon-reload
+systemctl enable --now soullink-relay
+journalctl -u soullink-relay -f
+```
+
+Os dois jogadores conectam com `--relay <IP_DA_VPS>:43383 --room=SEU_CODIGO_DE_SALA` (mantenha o `=`: um código gerado pode começar com `-`). A saída do bridge no terminal e o JSON do `--state-file` podem conter o código da sala: esconda-os em lives.
+
+#### Opcional: criptografar com TLS
+
+Sem certificado tudo funciona, mas o tráfego (incluindo o código da sala) passa pela internet sem criptografia. Se você tem um domínio apontando para o servidor:
+
+1. Emita um certificado, ex.: `certbot certonly --standalone -d soullink.example.com` (a porta 80 precisa estar acessível).
+2. Descomente as duas linhas `LoadCredential` do arquivo de serviço, com o seu domínio, e adicione em `[relay]` no TOML:
+
+   ```toml
+   tls_cert = "/run/credentials/soullink-relay.service/cert.pem"
+   tls_key = "/run/credentials/soullink-relay.service/key.pem"
+   ```
+
+3. Rode `systemctl daemon-reload && systemctl restart soullink-relay`. O relay só lê o certificado ao iniciar, então salve um hook que o reinicia nas renovações (isto renova uma vez agora e guarda o hook):
+
+   ```bash
+   certbot renew --force-renewal --deploy-hook "systemctl restart soullink-relay"
+   ```
+
+4. Os dois jogadores passam a usar `--relay tls://soullink.example.com:43383`. Um relay com TLS ligado não aceita mais conexões `host:porta` sem criptografia.
+
+Sem domínio, um certificado autoassinado também funciona se cada jogador apontar a variável de ambiente `SSL_CERT_FILE` para uma cópia do certificado, e se ele listar o endereço do servidor em `subjectAltName`.
 
 ---
 
@@ -367,6 +422,8 @@ A ROM só carrega o chunk quando o `Local TID` gravado nele é zero ou igual ao 
 | `bridge.py` fica preso em `Waiting for emulator...` no Linux | `ptrace_scope=1` bloqueando `/proc/<pid>/mem` ou nome do processo diferente | Cheque `ps aux \| grep -iE 'melonds\|desmume'`, passe `--pid <PID>`, ajuste `sudo sysctl -w kernel.yama.ptrace_scope=0` ou use `--backend mmap` + `emu_bridge.lua` |
 | `Invalid --room: Room code length ... exceeds maximum of 15` | Código de sala com mais de 15 caracteres ASCII | Use no máximo 15 caracteres ASCII (ex.: `johto-duo`) |
 | Um jogador entra e o outro cai imediatamente | Ambos carregaram uma cópia do mesmo save (mesmo `trainerId`) | Use saves com `Trainer ID` diferentes em cada instância |
+| `Relay refused the connection: this room code is not allowed there` | O relay define `rooms` e o `--room` não está na lista | Use exatamente o código de sala configurado no relay |
+| Bridge conecta e cai repetidamente, ou mostra erro de certificado/SSL | Só um dos lados usa TLS, ou o certificado não é confiável | Use `tls://` apenas quando o relay tiver `tls_cert` definido, com o domínio para o qual o certificado foi emitido |
 | `partnerOnline=0` mesmo com os dois abertos | `--room` diferente entre PC A e PC B, ou porta TCP `43383` bloqueada no firewall | Confirme `--room` idêntico nos dois PCs e teste conectividade com `nc -zv <IP_DO_RELAY> 43383` |
 | Emulador aberto, mas `SLMBOX01` não é encontrado | ROM aberta não é a ROM compilada deste repo (é uma ROM vanilla) | Abra `build/heartgold.us/pokeheartgold.us.nds` compilada a partir desta branch |
 
