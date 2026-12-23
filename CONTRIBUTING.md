@@ -1,71 +1,26 @@
 # Contributing
 
-<!--toc:start-->
-- [Code Formatting](#code-formatting)
-<!--toc:end-->
+Loose guidelines for contributing to PokéSoulLink. ALL PERSONS OPENING PULL REQUESTS TO THIS REPOSITORY AGREE TO ABIDE BY THEM.
 
-This document provides a synopsis and loose guidelines for how to contribute to this project. It is a work in progress. Maintainers should expand this document.
+Do not send anything from this repository to [pret](https://github.com/pret/pokeheartgold) (see the [README](README.md#about-this-repository)).
 
-ALL PERSONS OPENING PULL REQUESTS TO THIS REPOSITORY AGREE TO ABIDE BY THE POLICIES OUTLINED IN THIS DOCUMENT.
+## Getting started
 
-## Code Formatting
+- Build the ROM: [INSTALL.md](INSTALL.md). Use `make COMPARE=0` for the mod.
+- Connect two games: [connection and monitoring tutorial](docs/soulink/connection-and-monitoring-tutorial.md) ([Português](docs/soulink/tutorial-conexao-e-monitoramento.md)).
+- Relay and bridge: [tools/soullink/README.md](tools/soullink/README.md).
 
-This repository includes an opinionated `clang-format` specification to ensure that we maintain a common code style. For convenience, a pre-commit hook is also provided in `.githooks` which will run `clang-format` against any staged changes prior to executing a commit.
+## Tests
 
-### Requirements
-
-- `clang-format@18` or newer
-
-### Usage
-
-To set up the pre-commit hook:
+CI runs these on every pull request:
 
 ```sh
-git config --local core.hooksPath .githooks/
+python3 -m unittest discover -s tools/soullink
+python3 -m unittest discover -s tools/progress
 ```
 
-To run the formatter on the full source tree:
+Some end-to-end tests are silently skipped without Lua 5.4 installed.
 
-```bash
-./format.sh
-```
+## Code formatting
 
-### Nonmatching functions
-
-clang-format does not recognize the syntax for inline asm that is required by mwccarm, so it should be disabled for non-matching functions specifically. clang-format accepts directives via comments of the form `// clang-format [on|off]`. Example:
-
-```c
-#ifdef NONMATCHING
-void func() {
-    // ...
-}
-#else
-// clang-format off
-asm void func() {
-    push {lr}
-    // ...
-    pop {pc}
-}
-// clang-format on
-#endif // NONMATCHING
-```
-
-### Ubuntu (WSL) Installation
-
-On older versions of Ubuntu, clang-format will default to earlier versions.
-To install clang-format-18 on Ubuntu (WSL), run the following:
-```sh
-wget https://apt.llvm.org/llvm.sh
-chmod +x llvm.sh
-sudo ./llvm.sh 18
-sudo apt install clang-format-18
-```
-And then create a symbolic link:
-```sh
-ln -s /usr/bin/clang-format-18 /usr/bin/clang-format
-```
-
-If you're using the pre-commit hook, you also want to set up a symlink for git:
-```sh
-git config alias.clang-format clang-format-18
-```
+C/C++ is currently formatted with `clang-format`; run `./format.sh` before opening a pull request.

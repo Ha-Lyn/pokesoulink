@@ -12,8 +12,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 TUTORIALS = {
-    "pt": ROOT / "docs/soullink/tutorial-conexao-e-monitoramento.md",
-    "en": ROOT / "docs/soullink/connection-and-monitoring-tutorial.md",
+    "pt": ROOT / "docs/soulink/tutorial-conexao-e-monitoramento.md",
+    "en": ROOT / "docs/soulink/connection-and-monitoring-tutorial.md",
 }
 STATE_PATH_IN_DOCS = "/tmp/soullink_state.json"
 

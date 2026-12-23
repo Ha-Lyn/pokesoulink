@@ -1,5 +1,5 @@
 # SoulLink relay on a Linux server (systemd 247+, Python 3.11+).
-# Setup steps: docs/soullink/connection-and-monitoring-tutorial.md
+# Setup steps: docs/soulink/connection-and-monitoring-tutorial.md
 [Unit]
 Description=PokeSoulLink relay
 Wants=network-online.target
