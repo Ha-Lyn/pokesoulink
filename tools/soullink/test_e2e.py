@@ -19,6 +19,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from typing import Callable, Optional
@@ -1808,6 +1809,32 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(await asyncio.wait_for(reader.read(), timeout=1.0), b"")
                     finally:
                         writer.close()
+
+    async def test_relay_connection_cap_drops_waiting_clients_but_never_players(self) -> None:
+        async def connect(trainer_id: int = 0):
+            reader, writer = await asyncio.open_connection("127.0.0.1", self.port)
+            self.addCleanup(writer.close)
+            if trainer_id:
+                writer.write(pack_packet(HandshakePayload(trainer_id=trainer_id, room_code="cap"), seq=1))
+                await asyncio.wait_for(reader.readexactly(SL_PKT_HEADER_SIZE), timeout=1.0)
+            return reader, writer
+
+        async def assert_dropped(reader: asyncio.StreamReader) -> None:
+            try:
+                self.assertEqual(await asyncio.wait_for(reader.read(), timeout=1.0), b"")
+            except ConnectionError:
+                pass
+
+        with mock.patch.object(sys.modules[SoulLinkRelayServer.__module__], "MAX_CONNECTIONS", 2):
+            await connect(1)
+            waiting_reader, _ = await connect()
+            await connect(2)
+            await assert_dropped(waiting_reader)
+            self.assertEqual(self.server.rooms_snapshot, {"cap": 2})
+
+            refused_reader, _ = await connect()
+            await assert_dropped(refused_reader)
+            self.assertEqual(self.server.rooms_snapshot, {"cap": 2})
 
     async def test_unwritable_state_file_does_not_drop_frames_or_break_loops(self) -> None:
         """Thread #10: --state-file I/O errors never drop frames or terminate bridge loops."""

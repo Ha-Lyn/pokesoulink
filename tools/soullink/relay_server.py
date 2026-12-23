@@ -76,6 +76,7 @@ DEFAULT_MAX_ROOM_SIZE = 2
 DEFAULT_SEND_QUEUE_SIZE = 256
 DEFAULT_WRITE_TIMEOUT = 10.0
 DEFAULT_CLOSE_TIMEOUT = 1.0
+MAX_CONNECTIONS = 256
 
 
 def validate_max_room_size(max_room_size: int) -> int:
@@ -320,6 +321,17 @@ class SoulLinkRelayServer:
         async with self._server:
             await self._server.serve_forever()
 
+    def _make_room_for_connection(self) -> bool:
+        """At the cap, drop the oldest client that has not joined a room; never drop a player."""
+        open_clients = [c for c in self._clients if not c.closed]
+        if len(open_clients) < MAX_CONNECTIONS:
+            return True
+        waiting = [c for c in open_clients if c.room_code is None]
+        if not waiting:
+            return False
+        min(waiting, key=lambda c: c.client_id).request_close(abort=True)
+        return True
+
     def _handle_connection(
         self,
         reader: asyncio.StreamReader,
@@ -525,6 +537,10 @@ class SoulLinkRelayServer:
     ) -> None:
         peername = writer.get_extra_info("peername")
         peer_addr = f"{peername[0]}:{peername[1]}" if peername else "unknown"
+        if not self._make_room_for_connection():
+            logger.warning("Connection limit (%d) reached; refusing %s", MAX_CONNECTIONS, peer_addr)
+            writer.transport.abort()
+            return
         cid = self._next_client_id
         self._next_client_id += 1
 
