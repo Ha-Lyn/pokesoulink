@@ -1789,6 +1789,26 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                 except Exception:
                     pass
 
+    async def test_relay_rooms_allowlist_rejects_unlisted_and_empty_rooms(self) -> None:
+        async with SoulLinkRelayServer(
+            host="127.0.0.1", port=0, rooms=frozenset({"secret-room"})
+        ) as relay:
+            for room, accepted in (("secret-room", 1), ("other-room", 0), ("", 0)):
+                with self.subTest(room=room):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", relay.bound_port)
+                    try:
+                        writer.write(pack_packet(HandshakePayload(trainer_id=1, room_code=room), seq=1))
+                        raw = await asyncio.wait_for(
+                            reader.readexactly(SL_PKT_HEADER_SIZE + SL_RELAY_STATUS_SIZE), timeout=1.0
+                        )
+                        _, status = unpack_packet(raw)
+                        self.assertEqual(status.connected_to_relay, accepted)
+                        self.assertEqual(status.peer_count, accepted)
+                        if not accepted:
+                            self.assertEqual(await asyncio.wait_for(reader.read(), timeout=1.0), b"")
+                    finally:
+                        writer.close()
+
     async def test_unwritable_state_file_does_not_drop_frames_or_break_loops(self) -> None:
         """Thread #10: --state-file I/O errors never drop frames or terminate bridge loops."""
         # Create a regular file where the state-file's parent directory would be -> mkdir raises OSError

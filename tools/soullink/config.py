@@ -69,6 +69,7 @@ class RelayConfig:
     host: str = DEFAULT_RELAY_HOST
     port: int = DEFAULT_RELAY_PORT
     max_room_size: int = DEFAULT_MAX_ROOM_SIZE
+    rooms: frozenset[str] = frozenset()  # empty = any room
     verbose: bool = False
     write_timeout: float = DEFAULT_RELAY_WRITE_TIMEOUT
     close_timeout: float = DEFAULT_RELAY_CLOSE_TIMEOUT
@@ -156,6 +157,23 @@ def _expect_float(value: Any, key: str, *, min_exclusive: Optional[float] = None
     return parsed
 
 
+def _parse_rooms(value: Any, key: str) -> frozenset[str]:
+    if not isinstance(value, list):
+        raise ConfigError(f"'{key}' must be a list of room codes")
+    rooms = set()
+    for item in value:
+        try:
+            room = validate_room_code(_expect_str(item, key))
+        except ConfigError:
+            raise
+        except ValueError as exc:
+            raise ConfigError(f"Invalid '{key}': {exc}") from exc
+        if not room:
+            raise ConfigError(f"'{key}' cannot contain an empty room code")
+        rooms.add(room)
+    return frozenset(rooms)
+
+
 def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
     _check_allowed_keys(
         raw,
@@ -164,6 +182,7 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
                 "host",
                 "port",
                 "max_room_size",
+                "rooms",
                 "verbose",
                 "write_timeout",
                 "close_timeout",
@@ -186,6 +205,8 @@ def _parse_relay_section(raw: Mapping[str, Any]) -> RelayConfig:
         cfg.max_room_size = _expect_int(
             raw["max_room_size"], "relay.max_room_size", min_value=MIN_MAX_ROOM_SIZE
         )
+    if "rooms" in raw:
+        cfg.rooms = _parse_rooms(raw["rooms"], "relay.rooms")
     if "verbose" in raw:
         cfg.verbose = _expect_bool(raw["verbose"], "relay.verbose")
     if "write_timeout" in raw:

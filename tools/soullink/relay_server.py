@@ -234,6 +234,7 @@ class SoulLinkRelayServer:
         write_timeout: float = DEFAULT_WRITE_TIMEOUT,
         close_timeout: float = DEFAULT_CLOSE_TIMEOUT,
         send_queue_size: int = DEFAULT_SEND_QUEUE_SIZE,
+        rooms: frozenset[str] = frozenset(),
     ) -> None:
         self.host = host
         self.port = port
@@ -241,6 +242,7 @@ class SoulLinkRelayServer:
         self.write_timeout = write_timeout
         self.close_timeout = close_timeout
         self.send_queue_size = max(1, int(send_queue_size))
+        self.rooms = rooms
 
         self._server: Optional[asyncio.AbstractServer] = None
         self._rooms: dict[str, list[RelayClient]] = {}
@@ -377,6 +379,22 @@ class SoulLinkRelayServer:
         room_code = handshake.room_code.strip() or "default"
         trainer_id = handshake.trainer_id
         trainer_name = decode_trainer_name(handshake.trainer_name)
+
+        if self.rooms and room_code not in self.rooms:
+            logger.warning(
+                "Rejecting client #%d (%s): room is not in the relay's allowed rooms",
+                client.client_id,
+                client.peer_addr,
+            )
+            # peer_count=0 tells the bridge "room not allowed"; a full room reports >= 2.
+            client.enqueue(
+                pack_packet(
+                    RelayStatusPayload(connected_to_relay=0, partner_online=0, peer_count=0),
+                    pkt_type=SL_PKT_RELAY_STATUS,
+                    seq=client.next_status_seq(),
+                )
+            )
+            return False
 
         # Already in the same room? Just update metadata and forward the handshake.
         if client.room_code == room_code:
@@ -643,6 +661,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     args.write_timeout = relay_cfg.write_timeout
     args.close_timeout = relay_cfg.close_timeout
     args.send_queue_size = relay_cfg.send_queue_size
+    args.rooms = relay_cfg.rooms
 
     try:
         args.max_room_size = validate_max_room_size(args.max_room_size)
@@ -661,6 +680,7 @@ async def _run_cli(args: argparse.Namespace) -> None:
         write_timeout=args.write_timeout,
         close_timeout=args.close_timeout,
         send_queue_size=args.send_queue_size,
+        rooms=args.rooms,
     )
     await server.start()
 

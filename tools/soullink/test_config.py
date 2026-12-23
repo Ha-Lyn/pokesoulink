@@ -211,6 +211,9 @@ relay_port = 43399
                 ("unknown_relay_key", "[relay]\nunknown_opt = 1\n"),
                 ("bad_port_type", "[relay]\nport = true\n"),
                 ("bad_max_room_size", "[relay]\nmax_room_size = 1\n"),
+                ("rooms_not_a_list", '[relay]\nrooms = "johto-duo"\n'),
+                ("rooms_empty_code", '[relay]\nrooms = [" "]\n'),
+                ("rooms_code_too_long", '[relay]\nrooms = ["0123456789abcdef"]\n'),
                 ("bad_send_queue_size_top", "[relay]\nsend_queue_size = 2\n"),
                 ("bad_send_queue_size_nested", "[relay.timeouts]\nsend_queue_size = 2\n"),
                 ("inf_rx_stall_timeout", "[bridge.timeouts]\nrx_stall = inf\n"),
@@ -235,6 +238,14 @@ relay_port = 43399
             cfg_path.write_text("[relay.timeouts]\nsend_queue_size = 3\n", encoding="utf-8")
             cfg = load_config(cfg_path)
             self.assertEqual(cfg.relay.send_queue_size, 3)
+
+    def test_relay_rooms_allowlist(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "rooms.toml"
+            cfg_path.write_text('[relay]\nrooms = ["johto-duo", "kanto"]\n', encoding="utf-8")
+            args = parse_relay_args(["--config", str(cfg_path)])
+            self.assertEqual(args.rooms, {"johto-duo", "kanto"})
+        self.assertEqual(parse_relay_args(["--no-config"]).rooms, frozenset())
 
     def test_section_isolation_between_relay_and_bridge(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
