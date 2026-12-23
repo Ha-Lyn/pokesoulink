@@ -108,7 +108,7 @@ systemctl enable --now soullink-relay
 journalctl -u soullink-relay -f
 ```
 
-Both players connect with `--relay <VPS_IP>:43383 --room YOUR_ROOM_CODE`. The bridge's terminal output and the `--state-file` JSON can contain the room code: hide them on stream.
+Both players connect with `--relay <VPS_IP>:43383 --room=YOUR_ROOM_CODE` (keep the `=`: a generated code can start with `-`). The bridge's terminal output and the `--state-file` JSON can contain the room code: hide them on stream.
 
 #### Optional: encrypt with TLS
 
