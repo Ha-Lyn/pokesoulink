@@ -29,8 +29,8 @@ Regras completas (em inglês): [Nuzlocke University — Soul Link Nuzlocke Rules
 
 1. **Compile a ROM:** siga o [INSTALL.md](INSTALL.md) (a ROM é compilada com `make COMPARE=0`).
 2. **Conecte os dois jogos e acompanhe a jornada ao vivo:** siga o tutorial
-   - 🇧🇷 [Como Configurar a Conexão SoulLink e Acompanhar em Tempo Real](docs/soullink/tutorial-conexao-e-monitoramento.md)
-   - 🇺🇸 [Setting Up the SoulLink Connection and Live Monitoring](docs/soullink/connection-and-monitoring-tutorial.md)
+   - 🇧🇷 [Como Configurar a Conexão SoulLink e Acompanhar em Tempo Real](docs/soulink/tutorial-conexao-e-monitoramento.md)
+   - 🇺🇸 [Setting Up the SoulLink Connection and Live Monitoring](docs/soulink/connection-and-monitoring-tutorial.md)
 3. **Referência do relay e da bridge** (opções, backends, testes): [tools/soullink/README.md](tools/soullink/README.md)
 
 ## Sobre este repositório

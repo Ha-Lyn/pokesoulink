@@ -72,7 +72,7 @@ Opções apenas no TOML, em `[relay]`:
 - `rooms`: salas permitidas; o código da sala funciona como senha. **Defina sempre que o relay estiver acessível pela internet** (padrão: aceita qualquer sala).
 - `tls_cert` / `tls_key`: TLS **opcional**; sem eles o relay usa TCP puro. Com eles, os bridges conectam com `--relay tls://dominio:43383`.
 
-Para hospedar em uma VPS, veja [o tutorial](../../docs/soullink/tutorial-conexao-e-monitoramento.md#hospedar-o-relay-em-um-servidor-linux-público).
+Para hospedar em uma VPS, veja [o tutorial](../../docs/soulink/tutorial-conexao-e-monitoramento.md#hospedar-o-relay-em-um-servidor-linux-público).
 
 ---
 
