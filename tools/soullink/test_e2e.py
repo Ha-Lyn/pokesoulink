@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -1855,6 +1856,45 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             rom_a.close()
             rom_b.close()
 
+    @unittest.skipUnless(shutil.which("openssl"), "needs the openssl CLI to create a certificate")
+    async def test_bridges_sync_over_tls_and_untrusted_certificate_is_refused(self) -> None:
+        cert, key = self.tmp / "cert.pem", self.tmp / "key.pem"
+        subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
+                "-subj", "/CN=soullink-test", "-addext", "subjectAltName=IP:127.0.0.1",
+                "-keyout", str(key), "-out", str(cert),
+            ],
+            check=True,
+            capture_output=True,
+        )
+        server_context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+        server_context.load_cert_chain(cert, key)
+        async with SoulLinkRelayServer(host="127.0.0.1", port=0, ssl_context=server_context) as relay:
+            rom_a, rom_b, bridge_a, bridge_b = self._make_pair(room="tls-room")
+            bridge_a.relay_port = bridge_b.relay_port = relay.bound_port
+            bridge_a.ssl_context = ssl.create_default_context(cafile=str(cert))
+            bridge_b.ssl_context = ssl.create_default_context()  # does not trust the certificate
+            try:
+                await bridge_a.start()
+                await bridge_b.start()
+                await tick_until([rom_a, rom_b], lambda: rom_a.relay_connected and relay.rooms_snapshot)
+                await asyncio.sleep(0.3)
+                self.assertFalse(bridge_b.relay_connected)
+                self.assertEqual(relay.rooms_snapshot.get("tls-room"), 1)
+
+                bridge_b.ssl_context = bridge_a.ssl_context
+                await tick_until(
+                    [rom_a, rom_b],
+                    lambda: rom_a.partner_trainer_id == rom_b.trainer_id
+                    and rom_b.partner_trainer_id == rom_a.trainer_id,
+                )
+            finally:
+                await bridge_a.stop()
+                await bridge_b.stop()
+                rom_a.close()
+                rom_b.close()
+
     async def test_unwritable_state_file_does_not_drop_frames_or_break_loops(self) -> None:
         """Thread #10: --state-file I/O errors never drop frames or terminate bridge loops."""
         # Create a regular file where the state-file's parent directory would be -> mkdir raises OSError
@@ -2147,7 +2187,7 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
             eof_reader = asyncio.StreamReader()
             eof_reader.feed_eof()
 
-            async def _fake_open_connection(_host: str, _port: int):
+            async def _fake_open_connection(_host: str, _port: int, **_kwargs):
                 bridge_a._stop_event.set()
                 return eof_reader, stalled_close_writer
 

@@ -302,6 +302,8 @@ def _parse_bridge_section(raw: Mapping[str, Any]) -> BridgeConfig:
             host = _expect_str(raw["relay_host"], "bridge.relay_host").strip()
             if not host:
                 raise ConfigError("'bridge.relay_host' cannot be empty")
+            if "://" in host:
+                raise ConfigError("'bridge.relay_host' takes a bare host; for TLS use bridge.relay = \"tls://host:port\"")
         if "relay_port" in raw:
             port = _expect_int(raw["relay_port"], "bridge.relay_port", min_value=1, max_value=65535)
         cfg.relay = _format_relay_endpoint(host, port)

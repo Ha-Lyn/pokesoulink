@@ -222,6 +222,7 @@ relay_port = 43399
                 ("nan_write_timeout", "[relay.timeouts]\nwrite = nan\n"),
                 ("neg_inf_poll_interval", "[bridge]\npoll_interval = -inf\n"),
                 ("both_relay_and_host", '[bridge]\nrelay = "127.0.0.1:43383"\nrelay_host = "127.0.0.1"\n'),
+                ("tls_in_relay_host", '[bridge]\nrelay_host = "tls://example.com"\n'),
                 ("bad_backend", '[bridge]\nbackend = "tcp"\n'),
                 ("bad_room", '[bridge]\nroom = "0123456789abcdef"\n'),
                 ("bad_reconnect_order", "[bridge.timeouts]\nreconnect_base = 5.0\nreconnect_max = 1.0\n"),
