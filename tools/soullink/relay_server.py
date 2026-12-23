@@ -461,8 +461,7 @@ class SoulLinkRelayServer:
             stale_peers = [p for p in peers if p.trainer_id == trainer_id and p is not client]
             for stale in stale_peers:
                 logger.info(
-                    "Room '%s': replacing stale client #%d (tid=0x%08X) with client #%d",
-                    room_code,
+                    "Replacing stale client #%d (tid=0x%08X) with client #%d",
                     stale.client_id,
                     trainer_id,
                     client.client_id,
@@ -475,8 +474,7 @@ class SoulLinkRelayServer:
 
         if len(peers) >= self.max_room_size:
             logger.warning(
-                "Room '%s' is full (%d/%d); rejecting client #%d (%s)",
-                room_code,
+                "Room is full (%d/%d); rejecting client #%d (%s)",
                 len(peers),
                 self.max_room_size,
                 client.client_id,
@@ -520,9 +518,9 @@ class SoulLinkRelayServer:
         client.trainer_name = trainer_name
         peers.append(client)
 
+        # The room code is the relay's password: never log it.
         logger.info(
-            "Room '%s': client #%d joined (trainer='%s', tid=0x%08X, peers=%d/%d)",
-            room_code,
+            "Client #%d joined its room (trainer='%s', tid=0x%08X, peers=%d/%d)",
             client.client_id,
             trainer_name or "<unnamed>",
             trainer_id,
@@ -554,8 +552,7 @@ class SoulLinkRelayServer:
         if client in peers:
             peers.remove(client)
             logger.info(
-                "Room '%s': client #%d left (remaining=%d)",
-                room_code,
+                "Client #%d left its room (remaining=%d)",
                 client.client_id,
                 len(peers),
             )

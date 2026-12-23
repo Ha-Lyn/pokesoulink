@@ -1812,6 +1812,26 @@ class TestSoulLinkEndToEnd(unittest.IsolatedAsyncioTestCase):
                     finally:
                         writer.close()
 
+    async def test_relay_logs_never_contain_the_room_code(self) -> None:
+        with self.assertLogs("soullink.relay", "DEBUG") as logs:
+            async with SoulLinkRelayServer(host="127.0.0.1", port=0) as relay:
+                writers = []
+                # Join, second player, room full, stale replacement; closing covers leaving.
+                for trainer_id in (1, 2, 3, 1):
+                    reader, writer = await asyncio.open_connection("127.0.0.1", relay.bound_port)
+                    writers.append(writer)
+                    writer.write(
+                        pack_packet(HandshakePayload(trainer_id=trainer_id, room_code="secret-room"), seq=1)
+                    )
+                    await asyncio.wait_for(reader.readexactly(SL_PKT_HEADER_SIZE), timeout=1.0)
+                for writer in writers:
+                    writer.close()
+                await tick_until([], lambda: not relay.rooms_snapshot)
+        output = "\n".join(logs.output)
+        for event in ("joined", "Room is full", "Replacing stale", "left"):
+            self.assertIn(event, output)
+        self.assertNotIn("secret-room", output)
+
     async def test_relay_connection_cap_drops_waiting_clients_but_never_players(self) -> None:
         async def connect(trainer_id: int = 0):
             reader, writer = await asyncio.open_connection("127.0.0.1", self.port)

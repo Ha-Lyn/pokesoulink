@@ -108,7 +108,7 @@ systemctl enable --now soullink-relay
 journalctl -u soullink-relay -f
 ```
 
-Os dois jogadores conectam com `--relay <IP_DA_VPS>:43383 --room SEU_CODIGO_DE_SALA`. A saída do `--inspect` e o JSON do `--state-file` contêm o código da sala: esconda-os em lives.
+Os dois jogadores conectam com `--relay <IP_DA_VPS>:43383 --room SEU_CODIGO_DE_SALA`. A saída do bridge no terminal e o JSON do `--state-file` podem conter o código da sala: esconda-os em lives.
 
 #### Opcional: criptografar com TLS
 
