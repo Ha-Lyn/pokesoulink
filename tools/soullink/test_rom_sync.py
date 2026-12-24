@@ -936,6 +936,26 @@ int main(void) {
     SoulLink_OutboxAckUpTo(lastAck);
     assert(sSoulLinkState.save.outboxCount == 0u);
 
+    /* A catch older than the snapshot must be ACKed without re-adding evicted A to the full roster */
+    {
+        SoulLinkPayloadMonEvent ev = {0};
+        SoulLinkSaveData before;
+        ev.eventSeq = 51u;
+        ev.eventType = SL_EV_CAUGHT;
+        ev.revision = 50u;
+        ev.mon.personality = 0x1001u;
+        ev.mon.otId = 0x42u;
+        ev.mon.species = 2u;
+        ev.mon.location = SL_LOC_PC_BOX;
+        ev.mon.metLocation = MAPSEC_ROUTE_29;
+        ev.mon.flags = SL_MON_FLAG_WILD_ENCOUNTER;
+        before = sSoulLinkState.save;
+        before.partnerLastRecvSeq = 51u;
+        SoulLink_HandleMonEvent((const u8 *)&ev, sizeof(ev));
+        assert(lastAck == 51u);
+        assert(memcmp(&before, &sSoulLinkState.save, sizeof(before)) == 0);
+    }
+
     /* Eviction outside an active snapshot must set fullSyncNeeded so FrameUpdate triggers BeginFullSync */
     {
         SoulLinkMonRecord monD = {0};
