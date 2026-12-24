@@ -5320,6 +5320,80 @@ dofile(script_path)
         self.assertEqual(saved["partner"]["roster"][key1]["species"], 25)
         self.assertEqual(saved["partner"]["roster"][key2]["species"], 133)
 
+    def test_link_mirror_survives_leader_rewind_until_replacement_completes(self) -> None:
+        """A same-partner rewind keeps the committed table until a whole replacement commits."""
+        state_file = self.tmp / "rewind_state.json"
+        tracker = BridgeStateTracker(state_file=state_file)
+
+        def handshake(trainer_id: int, revision: int) -> None:
+            tracker.observe(
+                "RX",
+                SoulLinkPacketHeader(pkt_type=SL_PKT_HANDSHAKE, seq=1),
+                HandshakePayload(trainer_id=trainer_id, local_revision=revision, room_code="rewind-room"),
+            )
+
+        def chunk(revision: int, link_id: int, start: int = 0, total: int = 1, last: bool = True) -> None:
+            tracker.observe(
+                "RX",
+                SoulLinkPacketHeader(pkt_type=SL_PKT_LINK_SYNC, seq=2),
+                LinkSyncPayload(
+                    link_revision=revision,
+                    leader_trainer_id=100,
+                    total_entries=total,
+                    start_index=start,
+                    count=1,
+                    flags=SL_LINK_SYNC_FLAG_LAST_CHUNK if last else 0,
+                    entries=[SoulLinkPair(link_id=link_id)],
+                ),
+            )
+
+        def mirror() -> tuple[int, list[int]]:
+            saved = json.loads(state_file.read_text(encoding="utf-8"))
+            return saved["link_revision"], [entry["link_id"] for entry in saved["links"]]
+
+        handshake(100, 10)
+        chunk(5, link_id=1)
+        self.assertEqual(mirror(), (5, [1]))
+
+        # Ordinary same-partner reconnect: the revision guard still applies.
+        handshake(100, 10)
+        chunk(4, link_id=2)
+        self.assertEqual(mirror(), (5, [1]))
+
+        # A transfer staged before the rewind cannot be finished after it.
+        chunk(6, link_id=2, total=2, last=False)
+        handshake(100, 7)
+        self.assertEqual(mirror(), (5, [1]))
+        chunk(6, link_id=3, start=1, total=2)
+        self.assertEqual(mirror(), (5, [1]))
+
+        # Interrupted, out-of-order, inconsistent and short transfers.
+        chunk(2, link_id=4, total=2, last=False)
+        handshake(100, 7)
+        self.assertEqual(mirror(), (5, [1]))
+        chunk(2, link_id=5, start=1, total=3)
+        chunk(2, link_id=4, total=3, last=False)
+        chunk(2, link_id=5, start=2, total=3)
+        chunk(2, link_id=4, total=2, last=False)
+        chunk(3, link_id=5, start=1, total=2)
+        chunk(2, link_id=4, total=2)
+        self.assertEqual(mirror(), (5, [1]))
+
+        # A complete replacement commits entries and lower revision together.
+        chunk(2, link_id=6, total=2, last=False)
+        self.assertEqual(mirror(), (5, [1]))
+        chunk(2, link_id=7, start=1, total=2)
+        self.assertEqual(mirror(), (2, [6, 7]))
+
+        # The rewind is consumed: the revision guard is back.
+        chunk(1, link_id=8)
+        self.assertEqual(mirror(), (2, [6, 7]))
+
+        # A partner change still clears the table at once.
+        handshake(100, 6)
+        handshake(200, 1)
+        self.assertEqual(mirror(), (0, []))
+
     def test_issue20_state_file_pointing_to_directory_does_not_crash(self) -> None:
         """Issue #20: --state-file pointing to '.', '/' or an existing directory logs warning and returns False."""
         for dir_path in (".", "/", self.tmp):

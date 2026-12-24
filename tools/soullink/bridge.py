@@ -579,6 +579,7 @@ class BridgeStateTracker:
         self.links: list[dict[str, Any]] = []
         self._link_leader_tid: int = 0
         self._link_stage: Optional[dict[str, Any]] = None
+        self._link_rewind_pending: bool = False
 
     @staticmethod
     def _mon_key(mon: SoulLinkMonRecord) -> str:
@@ -605,6 +606,7 @@ class BridgeStateTracker:
         self.links = []
         self._link_leader_tid = 0
         self._link_stage = None
+        self._link_rewind_pending = False
         if had_state and self.state_file is not None:
             self.save_json()
 
@@ -624,11 +626,16 @@ class BridgeStateTracker:
             prev_tid = target["trainer_id"]
             prev_rev = target["revision"]
             if direction == "RX" and prev_tid != 0 and payload.trainer_id != 0:
-                if payload.trainer_id != prev_tid or payload.local_revision < prev_rev:
+                if payload.trainer_id != prev_tid:
                     self.link_revision = 0
                     self.links = []
                     self._link_leader_tid = 0
                     self._link_stage = None
+                    self._link_rewind_pending = False
+                elif payload.local_revision < prev_rev:
+                    # Keep the committed table until its replacement arrives whole.
+                    self._link_stage = None
+                    self._link_rewind_pending = True
             target["trainer_id"] = payload.trainer_id
             target["trainer_name"] = decode_trainer_name(payload.trainer_name)
             target["revision"] = payload.local_revision
@@ -694,11 +701,16 @@ class BridgeStateTracker:
                     )
                     if (
                         self._link_stage["next_index"] == self._link_stage["total_entries"]
-                        and (leader_changed or payload.link_revision >= self.link_revision)
+                        and (
+                            leader_changed
+                            or self._link_rewind_pending
+                            or payload.link_revision >= self.link_revision
+                        )
                     ):
                         self.link_revision = payload.link_revision
                         self._link_leader_tid = payload.leader_trainer_id
                         self.links = self._link_stage["entries"]
+                        self._link_rewind_pending = False
                         changed = True
                     self._link_stage = None
 
