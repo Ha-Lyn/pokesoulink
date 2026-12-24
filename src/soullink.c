@@ -2127,14 +2127,15 @@ static void SoulLink_HandleMonEvent(const u8 *payload, u16 payloadLen) {
             existing = &sSoulLinkState.save.partnerMons[existingIdx];
         }
 
-        if (existing != NULL) {
-            if (ev.revision <= sSoulLinkState.committedSnapshotRev) {
-                shouldApply = FALSE;
-            } else if (ev.revision < existing->lastUpdateTick) {
+        // Checked even for unknown mons: re-adding one the snapshot dropped could evict a valid record.
+        if (ev.revision <= sSoulLinkState.committedSnapshotRev) {
+            shouldApply = FALSE;
+        } else if (existing != NULL) {
+            if (ev.revision < existing->lastUpdateTick) {
                 shouldApply = FALSE;
             } else if ((existing->flags & SL_MON_FLAG_IS_DEAD) != 0u
-                       && (ev.mon.flags & SL_MON_FLAG_IS_DEAD) == 0u
-                       && ev.revision <= existing->lastUpdateTick) {
+                && (ev.mon.flags & SL_MON_FLAG_IS_DEAD) == 0u
+                && ev.revision <= existing->lastUpdateTick) {
                 shouldApply = FALSE;
             }
         }
