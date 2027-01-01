@@ -8,6 +8,7 @@
 #include "launch_application.h"
 #include "map_header.h"
 #include "pokedex.h"
+#include "randomizer.h"
 #include "screen_fade.h"
 #include "task.h"
 #include "update_dex_received.h"
@@ -47,6 +48,7 @@ static BOOL CreateStarter(TaskManager *taskManager) {
                 SPECIES_CYNDAQUIL,
                 SPECIES_TOTODILE,
             };
+            u32 randSeed = Randomizer_GetSeed(fieldSystem->saveData);
             mapsec = MapHeader_GetMapSec(fieldSystem->location->mapId); // sp14
 
             env->args = Heap_AllocAtEnd(HEAP_ID_FIELD2, sizeof(struct ChooseStarterArgs));
@@ -55,8 +57,9 @@ static BOOL CreateStarter(TaskManager *taskManager) {
             for (i = 0; i < (int)NELEMS(species); i++) {
                 Pokemon *mon = &env->args->starters[i];
                 PlayerProfile *profile = Save_PlayerData_GetProfile(fieldSystem->saveData);
+                u16 starterSpecies = Randomizer_MapSpecies(randSeed, RAND_CTX_STARTER, 0, (u8)i, (u16)species[i]);
                 ZeroMonData(mon);
-                CreateMon(mon, species[i], 5, 32, FALSE, 0, OT_ID_PLAYER_ID, 0);
+                CreateMon(mon, starterSpecies, 5, 32, FALSE, 0, OT_ID_PLAYER_ID, 0);
                 MonSetCatchData(mon, profile, BALL_POKE, mapsec, 12, HEAP_ID_FIELD2);
                 {
                     int item = ITEM_NONE;
