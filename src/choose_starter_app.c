@@ -9,27 +9,28 @@
 
 #include "camera.h"
 #include "camera_translation.h"
+#include "char_tiles.h"
+#include "geometry_math.h"
 #include "gf_3d_render.h"
 #include "gf_3d_vramman.h"
 #include "gf_gfx_loader.h"
 #include "launch_application.h"
+#include "message_format.h"
+#include "oam_manager.h"
 #include "obj_char_transfer.h"
 #include "obj_pltt_transfer.h"
 #include "render_text.h"
 #include "render_window.h"
 #include "screen_fade.h"
 #include "sound.h"
+#include "sound_playback.h"
 #include "sprite.h"
+#include "sprite_resource_header.h"
 #include "sprite_transfer.h"
+#include "swap_3d_buffers.h"
 #include "system.h"
 #include "text.h"
 #include "touchscreen.h"
-#include "sound_playback.h"
-#include "sprite_resource_header.h"
-#include "oam_manager.h"
-#include "char_tiles.h"
-#include "geometry_math.h"
-#include "swap_3d_buffers.h"
 
 enum ChooseStarterInput {
     CHOOSE_STARTER_INPUT_NONE = 0,
@@ -235,6 +236,7 @@ static void reinitBallModelPosInDirection(struct ChooseStarterAppWork *work, int
 static void makeAndDrawWindows(struct ChooseStarterAppWork *work);
 static void loadBgGraphics(BgConfig *bgConfig, enum HeapID heapID);
 static u8 printMsgOnWinEx(Window *window, enum HeapID heapID, BOOL makeFrame, s32 msgBank, int msgno, u32 color, u32 speed, String **out);
+static u8 printStarterMsgOnWinEx(struct ChooseStarterAppWork *work, BOOL makeFrame, int msgno, u32 color, u32 speed, String **out);
 static void printMsgOnBottom(struct ChooseStarterAppWork *work, int msgId);
 static void freeWindow(Window *window);
 static int getInput(struct ChooseStarterAppWork *work);
@@ -304,12 +306,6 @@ BOOL ChooseStarter_Init(OverlayManager *ovy, int *state_p) {
     return TRUE;
 }
 
-static const int sSpecies[] = {
-    SPECIES_CHIKORITA,
-    SPECIES_CYNDAQUIL,
-    SPECIES_TOTODILE,
-};
-
 BOOL ChooseStarter_Main(OverlayManager *ovy, int *state) {
     struct ChooseStarterAppWork *work = OverlayManager_GetData(ovy);
     int cameraPathSel = CAMERA_PATH_NULL;
@@ -338,7 +334,7 @@ BOOL ChooseStarter_Main(OverlayManager *ovy, int *state) {
         *state = CHOOSE_STARTER_STATE_WAIT_INIT_MSG;
         break;
     case CHOOSE_STARTER_STATE_CONFIRM_MSG:
-        work->subPrinterId = printMsgOnWinEx(work->winTop, work->heapID, TRUE, NARC_msg_msg_0190_bin, msg_0190_00001 + work->curSelection, MAKE_TEXT_COLOR(1, 2, 15), work->textSpeed, &work->strbuf);
+        work->subPrinterId = printStarterMsgOnWinEx(work, TRUE, msg_0190_00001 + work->curSelection, MAKE_TEXT_COLOR(1, 2, 15), work->textSpeed, &work->strbuf);
         printMsgOnBottom(work, msg_0190_00008);
         GfGfx_EngineATogglePlanes(GX_PLANEMASK_BG1, GF_PLANE_TOGGLE_ON);
         GfGfx_EngineATogglePlanes(GX_PLANEMASK_BG2, GF_PLANE_TOGGLE_ON);
@@ -370,10 +366,10 @@ BOOL ChooseStarter_Main(OverlayManager *ovy, int *state) {
             work->modelAnimState = MODEL_ANM_STATE_BALL_ROCK;
             {
                 String *baseTrans = NULL;
-                printMsgOnWinEx(work->winTop, work->heapID, FALSE, NARC_msg_msg_0190_bin, msg_0190_00004 + work->curSelection, MAKE_TEXT_COLOR(1, 2, 15), 0, &baseTrans);
+                printStarterMsgOnWinEx(work, FALSE, msg_0190_00004 + work->curSelection, MAKE_TEXT_COLOR(1, 2, 15), 0, &baseTrans);
                 String_Delete(baseTrans);
             }
-            PlayCry(sSpecies[work->curSelection], FALSE);
+            PlayCry(GetMonData(work->choices[work->curSelection], MON_DATA_SPECIES, NULL), FALSE);
             printMsgOnBottom(work, msg_0190_00007);
             GfGfx_EngineATogglePlanes(GX_PLANEMASK_BG1, GF_PLANE_TOGGLE_ON);
             GfGfx_EngineATogglePlanes(GX_PLANEMASK_BG2, GF_PLANE_TOGGLE_ON);
@@ -424,10 +420,10 @@ BOOL ChooseStarter_Main(OverlayManager *ovy, int *state) {
         work->modelAnimState = MODEL_ANM_STATE_BALL_ROCK;
         {
             String *string = NULL;
-            printMsgOnWinEx(work->winTop, work->heapID, FALSE, NARC_msg_msg_0190_bin, msg_0190_00004 + work->curSelection, MAKE_TEXT_COLOR(1, 2, 15), 0, &string);
+            printStarterMsgOnWinEx(work, FALSE, msg_0190_00004 + work->curSelection, MAKE_TEXT_COLOR(1, 2, 15), 0, &string);
             String_Delete(string);
         }
-        PlayCry(sSpecies[work->curSelection], 0);
+        PlayCry(GetMonData(work->choices[work->curSelection], MON_DATA_SPECIES, NULL), 0);
         if (work->state != SELECT_STATE_INSPECT) {
             GfGfx_EngineATogglePlanes(GX_PLANEMASK_BG1, GF_PLANE_TOGGLE_ON);
             GfGfx_EngineATogglePlanes(GX_PLANEMASK_BG2, GF_PLANE_TOGGLE_ON);
@@ -1053,6 +1049,42 @@ static u8 printMsgOnWinEx(Window *window, enum HeapID heapID, BOOL makeFrame, s3
     } else {
         CopyWindowToVram(window);
     }
+    DestroyMsgData(msgData);
+    return ret;
+}
+
+static u8 printStarterMsgOnWinEx(struct ChooseStarterAppWork *work, BOOL makeFrame, int msgno, u32 color, u32 speed, String **out) {
+    MsgData *msgData;
+    MessageFormat *msgFmt;
+    String *templateStr;
+    u16 species;
+    u32 type1;
+    u8 ret;
+
+    GF_ASSERT(*out == NULL);
+    species = (u16)GetMonData(work->choices[work->curSelection], MON_DATA_SPECIES, NULL);
+    type1 = GetMonBaseStat(species, BASE_TYPE1);
+
+    msgData = NewMsgDataFromNarc(MSGDATA_LOAD_DIRECT, NARC_msgdata_msg, NARC_msg_msg_0190_bin, work->heapID);
+    GF_ASSERT(msgData != NULL);
+    msgFmt = MessageFormat_New(work->heapID);
+    templateStr = NewString_ReadMsgData(msgData, msgno);
+    *out = String_New(256, work->heapID);
+
+    BufferSpeciesName(msgFmt, 0, species);
+    BufferTypeName(msgFmt, 1, type1);
+    StringExpandPlaceholders(msgFmt, *out, templateStr);
+
+    FillWindowPixelBuffer(work->winTop, color);
+    ret = AddTextPrinterParameterizedWithColor(work->winTop, 1, *out, 0, 0, speed, color, NULL);
+    if (makeFrame) {
+        DrawFrameAndWindow2(work->winTop, FALSE, 0x200, 0);
+    } else {
+        CopyWindowToVram(work->winTop);
+    }
+
+    String_Delete(templateStr);
+    MessageFormat_Delete(msgFmt);
     DestroyMsgData(msgData);
     return ret;
 }

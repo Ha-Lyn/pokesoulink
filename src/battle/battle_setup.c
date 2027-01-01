@@ -7,10 +7,21 @@
 #include "msgdata/msg.naix"
 #include "msgdata/msg/msg_0445.h"
 
+#include "comm_state.h"
+#include "communication_command.h"
+#include "communication_core.h"
+#include "field_misc_events.h"
+#include "field_misc_util.h"
+#include "field_terrain.h"
+#include "field_time_events.h"
+#include "field_warp_state.h"
 #include "follow_mon.h"
+#include "gear_phone_ring_manager.h"
 #include "metatile_behavior.h"
 #include "mom_gift.h"
 #include "msgdata.h"
+#include "pokemon_summary.h"
+#include "randomizer.h"
 #include "save_link_ruleset.h"
 #include "save_local_field_data.h"
 #include "save_pokegear.h"
@@ -18,17 +29,7 @@
 #include "soullink.h"
 #include "sys_flags.h"
 #include "system.h"
-#include "communication_command.h"
-#include "communication_core.h"
-#include "comm_state.h"
-#include "field_terrain.h"
-#include "field_time_events.h"
 #include "union_room_avatar.h"
-#include "field_misc_util.h"
-#include "field_warp_state.h"
-#include "field_misc_events.h"
-#include "pokemon_summary.h"
-#include "gear_phone_ring_manager.h"
 
 static void BattleSetup_SetParty(BattleSetup *setup, Party *party, int battlerId);
 static void BattleSetup_SetProfile(BattleSetup *setup, PlayerProfile *profile, int battlerId);
@@ -127,7 +128,7 @@ BattleSetup *BattleSetup_New_Tutorial(enum HeapID heapID, FieldSystem *fieldSyst
         Pokemon *pokemon = AllocMonZeroed(heapID);
         CreateMon(pokemon, SPECIES_MARILL, 5, 32, FALSE, 0, OT_ID_RANDOM_NO_SHINY, 0);
         Party_AddMon(setup->party[BATTLER_PLAYER], pokemon);
-        CreateMon(pokemon, SPECIES_RATTATA, 2, 32, FALSE, 0, OT_ID_RANDOM_NO_SHINY, 0);
+        CreateMon(pokemon, Randomizer_IsEnabled() ? SPECIES_ARCEUS : SPECIES_RATTATA, 2, 32, FALSE, 0, OT_ID_RANDOM_NO_SHINY, 0);
         Party_AddMon(setup->party[BATTLER_ENEMY], pokemon);
         Heap_Free(pokemon);
     }

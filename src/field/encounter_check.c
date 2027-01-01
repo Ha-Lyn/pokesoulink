@@ -12,7 +12,9 @@
 #include "alph_puzzle.h"
 #include "bug_contest.h"
 #include "encounter.h"
+#include "field_misc_events.h"
 #include "field_roamer.h"
+#include "field_terrain.h"
 #include "follow_mon.h"
 #include "gf_rtc.h"
 #include "map_events.h"
@@ -20,17 +22,16 @@
 #include "metatile_behavior.h"
 #include "overlay_01.h"
 #include "overlay_02.h"
+#include "player_avatar_movement.h"
 #include "poke_overlay.h"
+#include "randomizer.h"
 #include "roamer.h"
 #include "safari_zone.h"
+#include "safari_zone_encounters.h"
 #include "script_pokemon_util.h"
+#include "swarm.h"
 #include "sys_flags.h"
 #include "sys_vars.h"
-#include "field_terrain.h"
-#include "player_avatar_movement.h"
-#include "field_misc_events.h"
-#include "safari_zone_encounters.h"
-#include "swarm.h"
 #include "wild_encounter.h"
 
 #define ENCOUNTER_TYPE_LAND       0
@@ -52,6 +53,7 @@ typedef struct UnlockedUnown {
 
 typedef struct EncounterGenState {
     u32 playerId;
+    u32 mapId;
     BOOL isRepel;
     BOOL isSweetScent;
     u8 level;
@@ -936,7 +938,10 @@ static BOOL FieldSystem_GenerateRegularEncounter(Pokemon *leadMon, int rodType, 
     if (EncounterGen_DoesRepelSuppressEncounter(level, encounterGen) == TRUE) {
         return FALSE;
     }
-    generateWildNonShinyAndAddToParty(encSlots[slot].species, level, battler, FALSE, encounterGen, leadMon, battleSetup);
+    {
+        u16 species = Randomizer_MapSpecies(encounterGen->playerId, RAND_CTX_WILD, (encounterGen->mapId << 4) | (u32)encType, slot, encSlots[slot].species);
+        generateWildNonShinyAndAddToParty(species, level, battler, FALSE, encounterGen, leadMon, battleSetup);
+    }
     return TRUE;
 }
 
@@ -1349,7 +1354,9 @@ static u8 EncounterGen_ChooseUnownForm(EncounterGenState *encounterGen) {
             ++numAvailableUnown;
         }
     }
-    if (isUnownSounds && numUncaughtUnown > 0 && (LCRandom() % 100) < 50) {
+    if (numAvailableUnown == 0) {
+        ret = (u8)(LCRandom() % UNOWN_FORM_MAX);
+    } else if (isUnownSounds && numUncaughtUnown > 0 && (LCRandom() % 100) < 50) {
         ret = availableUncaughtUnown[LCRandom() % numUncaughtUnown];
     } else {
         ret = availableUnown[LCRandom() % numAvailableUnown];
@@ -1404,6 +1411,7 @@ static void EncounterGenState_Init(FieldSystem *fieldSystem, Pokemon *pokemon, c
     }
     encounterGen->pokedex = Save_Pokedex_Get(fieldSystem->saveData);
     encounterGen->playerId = PlayerProfile_GetTrainerID(Save_PlayerData_GetProfile(fieldSystem->saveData));
+    encounterGen->mapId = fieldSystem->location->mapId;
 }
 
 static void FieldSystem_UpdateTurnFrameCounter(FieldSystem *fieldSystem) {

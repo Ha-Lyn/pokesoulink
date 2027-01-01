@@ -10,8 +10,10 @@ With Homebrew and (on Apple Silicon) Rosetta 2 installed:
 
 ```sh
 ./scripts/setup-macos.sh
-./scripts/build.sh progress
-./scripts/build.sh GAME_VERSION=SOULSILVER progress
+./scripts/build.sh COMPARE=0
+./scripts/build.sh COMPARE=0 RANDOMIZER=1
+./scripts/build.sh GAME_VERSION=SOULSILVER COMPARE=0
+./scripts/build.sh GAME_VERSION=SOULSILVER COMPARE=0 RANDOMIZER=1
 ```
 
 The setup helper installs native dependencies through Homebrew, uses locally supplied compiler and SDK archives and verifies
@@ -148,6 +150,22 @@ To build Pokemon SoulSilver, run `make soulsilver`. You do not need to clean you
 There are targets for building and testing changes to individual components without repackaging the ROM. For the ARM9 modules, run `make main`. For the ARM7 module, run `make sub`. For the filesystem, run `make filesystem`. To build these for SoulSilver, append `GAME_VERSION=SOULSILVER` to the appropriate command.
 
 At the end of building each of these, there is a checksum verification step. This makes sure that the final product is byte-for-byte equivalent to the retail ROM. To disable this, append `COMPARE=0` to your command.
+
+#### Randomizer
+
+The built-in runtime Pokémon randomizer is **disabled by default** (`RANDOMIZER=0`). To compile a ROM with the randomizer enabled, append `RANDOMIZER=1` (along with `COMPARE=0`):
+
+```sh
+# Linux / Windows
+make COMPARE=0 RANDOMIZER=1
+make soulsilver COMPARE=0 RANDOMIZER=1
+
+# macOS
+./scripts/build.sh COMPARE=0 RANDOMIZER=1
+./scripts/build.sh GAME_VERSION=SOULSILVER COMPARE=0 RANDOMIZER=1
+```
+
+To build again **without** the randomizer, omit `RANDOMIZER=1` (or pass `RANDOMIZER=0`). You do not need to run `make clean` when toggling `RANDOMIZER` — only `src/randomizer.o` is rebuilt and relinked.
 
 #### Windows
 

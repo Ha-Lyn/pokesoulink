@@ -12,6 +12,7 @@
 #include "msgdata.h"
 #include "party.h"
 #include "pokemon.h"
+#include "randomizer.h"
 #include "save_misc_data.h"
 
 void CreateNPCTrainerParty(BattleSetup *battleSetup, int trainerIndex, enum HeapID heapID);
@@ -275,12 +276,14 @@ void CreateNPCTrainerParty(BattleSetup *enemies, int partyIndex, enum HeapID hea
     u32 pidGender; // sp7C
     u32 personality;
     u32 seedBak;
+    u32 randSeed;
     u8 iv;
     Pokemon *mon;
 
     // We abuse the global RNG for personality value generation,
     // so back up the overworld state here.
     seedBak = GetLCRNGSeed();
+    randSeed = Randomizer_GetSeed(enemies->saveData);
     Party_InitWithMaxSize(enemies->party[partyIndex], PARTY_SIZE);
     data = (TRPOKE *)Heap_Alloc(heapID, sizeof(TRPOKE) * PARTY_SIZE);
     mon = AllocMonZeroed(heapID);
@@ -311,9 +314,14 @@ void CreateNPCTrainerParty(BattleSetup *enemies, int partyIndex, enum HeapID hea
             // in the upper 6 bits of the species.
             species = monSpecies[i].species & 0x3FF;
             form = (monSpecies[i].species & 0xFC00) >> 10;
-            // Starting in HGSS, additional checks are performed to
-            // rand each Pokemon's personality.
-            TrMon_OverridePidGender(species, form, monSpecies[i].genderAbilityOverride, &pidGender);
+            if (Randomizer_IsEnabled()) {
+                species = Randomizer_MapSpecies(randSeed, RAND_CTX_TRAINER, enemies->trainerId[partyIndex], (u8)i, species);
+                form = 0;
+            } else {
+                // Starting in HGSS, additional checks are performed to
+                // rand each Pokemon's personality.
+                TrMon_OverridePidGender(species, form, monSpecies[i].genderAbilityOverride, &pidGender);
+            }
             // Generate personality by seeding with a value based on the difficulty,
             // level, species, and opponent ID. Roll the RNG N times, where N is
             // the index of its trainer class. Finally, left shift the 16-bit
@@ -356,7 +364,12 @@ void CreateNPCTrainerParty(BattleSetup *enemies, int partyIndex, enum HeapID hea
         for (i = 0; i < enemies->trainer[partyIndex].data.npoke; i++) {
             species = monSpeciesMoves[i].species & 0x3FF;
             form = (monSpeciesMoves[i].species & 0xFC00) >> 10;
-            TrMon_OverridePidGender(species, form, monSpeciesMoves[i].genderAbilityOverride, &pidGender);
+            if (Randomizer_IsEnabled()) {
+                species = Randomizer_MapSpecies(randSeed, RAND_CTX_TRAINER, enemies->trainerId[partyIndex], (u8)i, species);
+                form = 0;
+            } else {
+                TrMon_OverridePidGender(species, form, monSpeciesMoves[i].genderAbilityOverride, &pidGender);
+            }
             personality = monSpeciesMoves[i].difficulty + monSpeciesMoves[i].level + species + enemies->trainerId[partyIndex];
             SetLCRNGSeed(personality);
             for (j = 0; j < enemies->trainer[partyIndex].data.trainerClass; j++) {
@@ -365,8 +378,10 @@ void CreateNPCTrainerParty(BattleSetup *enemies, int partyIndex, enum HeapID hea
             personality = (personality << 8) + pidGender;
             iv = (u8)((monSpeciesMoves[i].difficulty * 31) / 255);
             CreateMon(mon, species, monSpeciesMoves[i].level, iv, TRUE, (s32)personality, OT_ID_RANDOM_NO_SHINY, 0);
-            for (j = 0; j < MAX_MON_MOVES; j++) {
-                MonSetMoveInSlot(mon, monSpeciesMoves[i].moves[j], (u8)j);
+            if (!Randomizer_IsEnabled()) {
+                for (j = 0; j < MAX_MON_MOVES; j++) {
+                    MonSetMoveInSlot(mon, monSpeciesMoves[i].moves[j], (u8)j);
+                }
             }
             SetTrMonCapsule(monSpeciesMoves[i].capsule, mon, heapID);
             SetMonData(mon, MON_DATA_FORM, &form);
@@ -383,7 +398,12 @@ void CreateNPCTrainerParty(BattleSetup *enemies, int partyIndex, enum HeapID hea
         for (i = 0; i < enemies->trainer[partyIndex].data.npoke; i++) {
             species = monSpeciesItem[i].species & 0x3FF;
             form = (monSpeciesItem[i].species & 0xFC00) >> 10;
-            TrMon_OverridePidGender(species, form, monSpeciesItem[i].genderAbilityOverride, &pidGender);
+            if (Randomizer_IsEnabled()) {
+                species = Randomizer_MapSpecies(randSeed, RAND_CTX_TRAINER, enemies->trainerId[partyIndex], (u8)i, species);
+                form = 0;
+            } else {
+                TrMon_OverridePidGender(species, form, monSpeciesItem[i].genderAbilityOverride, &pidGender);
+            }
             personality = monSpeciesItem[i].difficulty + monSpeciesItem[i].level + species + enemies->trainerId[partyIndex];
             SetLCRNGSeed(personality);
             for (j = 0; j < enemies->trainer[partyIndex].data.trainerClass; j++) {
@@ -408,7 +428,12 @@ void CreateNPCTrainerParty(BattleSetup *enemies, int partyIndex, enum HeapID hea
         for (i = 0; i < enemies->trainer[partyIndex].data.npoke; i++) {
             species = monSpeciesItemMoves[i].species & 0x3FF;
             form = (monSpeciesItemMoves[i].species & 0xFC00) >> 10;
-            TrMon_OverridePidGender(species, form, monSpeciesItemMoves[i].genderAbilityOverride, &pidGender);
+            if (Randomizer_IsEnabled()) {
+                species = Randomizer_MapSpecies(randSeed, RAND_CTX_TRAINER, enemies->trainerId[partyIndex], (u8)i, species);
+                form = 0;
+            } else {
+                TrMon_OverridePidGender(species, form, monSpeciesItemMoves[i].genderAbilityOverride, &pidGender);
+            }
             personality = monSpeciesItemMoves[i].difficulty + monSpeciesItemMoves[i].level + species + enemies->trainerId[partyIndex];
             SetLCRNGSeed(personality);
             for (j = 0; j < enemies->trainer[partyIndex].data.trainerClass; j++) {
@@ -418,8 +443,10 @@ void CreateNPCTrainerParty(BattleSetup *enemies, int partyIndex, enum HeapID hea
             iv = (u8)((monSpeciesItemMoves[i].difficulty * 31) / 255);
             CreateMon(mon, species, monSpeciesItemMoves[i].level, iv, TRUE, (s32)personality, OT_ID_RANDOM_NO_SHINY, 0);
             SetMonData(mon, MON_DATA_HELD_ITEM, &monSpeciesItemMoves[i].item);
-            for (j = 0; j < MAX_MON_MOVES; j++) {
-                MonSetMoveInSlot(mon, monSpeciesItemMoves[i].moves[j], (u8)j);
+            if (!Randomizer_IsEnabled()) {
+                for (j = 0; j < MAX_MON_MOVES; j++) {
+                    MonSetMoveInSlot(mon, monSpeciesItemMoves[i].moves[j], (u8)j);
+                }
             }
             SetTrMonCapsule(monSpeciesItemMoves[i].capsule, mon, heapID);
             SetMonData(mon, MON_DATA_FORM, &form);

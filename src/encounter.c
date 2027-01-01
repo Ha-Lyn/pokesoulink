@@ -10,35 +10,36 @@
 #include "field/encounter_check.h"
 #include "fielddata/script/scr_seq/event_D10R0101.h"
 
+#include "battle_intro_config.h"
+#include "battle_record.h"
+#include "battle_recording.h"
+#include "battle_transition_task.h"
 #include "blackout.h"
 #include "catching_show.h"
+#include "communication_club_link.h"
+#include "communication_player_state.h"
+#include "field_environment_sound.h"
+#include "field_misc_events.h"
+#include "field_overworld_restore.h"
+#include "field_overworld_transition.h"
 #include "field_system.h"
 #include "field_warp_tasks.h"
+#include "frontier_field_support.h"
 #include "game_clear.h"
 #include "game_stats.h"
+#include "gear_phone_ring_manager.h"
 #include "launch_application.h"
 #include "link_ruleset_data.h"
 #include "map_object.h"
 #include "overlay_02.h"
 #include "overlay_03.h"
 #include "pokedex_util.h"
+#include "randomizer.h"
 #include "save_arrays.h"
 #include "save_local_field_data.h"
 #include "sound.h"
 #include "sound_system.h"
 #include "sys_flags.h"
-#include "battle_record.h"
-#include "battle_recording.h"
-#include "communication_player_state.h"
-#include "battle_intro_config.h"
-#include "battle_transition_task.h"
-#include "field_overworld_transition.h"
-#include "field_overworld_restore.h"
-#include "communication_club_link.h"
-#include "frontier_field_support.h"
-#include "field_misc_events.h"
-#include "field_environment_sound.h"
-#include "gear_phone_ring_manager.h"
 #include "use_item_on_mon.h"
 
 static BOOL Task_StartBattle(TaskManager *taskManager);
@@ -542,6 +543,7 @@ static BOOL Task_BugContestEncounter(TaskManager *taskManager) {
 void SetupAndStartWildBattle(TaskManager *taskManager, u16 species, u8 level, u32 *winFlag, BOOL canFlee, BOOL shiny) {
     BattleSetup *setup;
     FieldSystem *fieldSystem = TaskManager_GetFieldSystem(taskManager);
+    species = Randomizer_MapSpecies(Randomizer_GetSeed(fieldSystem->saveData), RAND_CTX_STATIC, fieldSystem->location->mapId, 0, species);
     setup = BattleSetup_New(HEAP_ID_FIELD2, BATTLE_TYPE_NONE);
     BattleSetup_InitFromFieldSystem(setup, fieldSystem);
     FieldSystem_GenerateSingleWildPokemon(fieldSystem, species, level, shiny, setup);
@@ -558,6 +560,7 @@ void SetupAndStartWildBattle(TaskManager *taskManager, u16 species, u8 level, u3
 void SetupAndStartFatefulWildBattle(TaskManager *taskManager, u16 species, u8 level, u32 *winFlag, BOOL canRun) {
     BattleSetup *setup;
     FieldSystem *fieldSystem = TaskManager_GetFieldSystem(taskManager);
+    species = Randomizer_MapSpecies(Randomizer_GetSeed(fieldSystem->saveData), RAND_CTX_STATIC, fieldSystem->location->mapId, 0, species);
     setup = BattleSetup_New(HEAP_ID_FIELD2, 0);
     BattleSetup_InitFromFieldSystem(setup, fieldSystem);
     FieldSystem_GenerateSingleWildPokemon(fieldSystem, species, level, FALSE, setup);

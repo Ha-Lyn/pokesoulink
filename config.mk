@@ -1,6 +1,7 @@
 GAME_VERSION       ?= HEARTGOLD
 GAME_REMASTER      ?= 0
 GAME_LANGUAGE      ?= ENGLISH
+RANDOMIZER         ?= 0
 
 ifeq ($(GAME_VERSION),HEARTGOLD)
 buildname     := heartgold

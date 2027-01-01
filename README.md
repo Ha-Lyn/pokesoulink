@@ -22,12 +22,13 @@ Full rules: [Nuzlocke University — Soul Link Nuzlocke Rules](https://nuzlockeu
 - **Syncs that state with your partner in real time** through a small TCP relay and a PC-side bridge that reads the emulator's memory. You can watch your partner's party and the state of every linked Pokémon live.
 - **Keeps working when the connection drops.** Events queue up locally, are saved in the `.sav`, and are replayed when your partner reconnects.
 - **Runs on ordinary DS emulators** (melonDS, DeSmuME, BizHawk), and the PC tools only need Python 3.10+, with no extra packages.
+- **Optional built-in Pokémon Randomizer:** compile with `RANDOMIZER=1` to randomize wild encounters, NPC trainers, starters (with dynamic Elm machine text), static encounters, gifts, and eggs using the save's Trainer ID as a deterministic seed — keeping original levels and level-up movesets.
 
 > 🚧 **In development:** for now the mod tracks and shares the state of both runs, and the players apply the rules themselves (boxing or releasing the linked partner). Applying the Soul Link rules automatically inside the game is in development.
 
 ## Getting started
 
-1. **Build the ROM:** follow [INSTALL.md](INSTALL.md) (the ROM is built with `make COMPARE=0`).
+1. **Build the ROM:** follow [INSTALL.md](INSTALL.md) (`make COMPARE=0`, or `make COMPARE=0 RANDOMIZER=1` to enable the built-in randomizer; on macOS, use `./scripts/build.sh COMPARE=0 [RANDOMIZER=1]`).
 2. **Connect the two games and follow the run live:** follow the tutorial
    - 🇺🇸 [Setting Up the SoulLink Connection and Live Monitoring](docs/soulink/connection-and-monitoring-tutorial.md)
    - 🇧🇷 [Como Configurar a Conexão SoulLink e Acompanhar em Tempo Real](docs/soulink/tutorial-conexao-e-monitoramento.md)

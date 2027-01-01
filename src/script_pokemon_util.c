@@ -8,6 +8,7 @@
 #include "get_egg.h"
 #include "party.h"
 #include "pokemon_mood.h"
+#include "randomizer.h"
 #include "render_animation.h"
 #include "update_dex_received.h"
 
@@ -27,6 +28,11 @@ BOOL GiveMon(enum HeapID heapID, SaveData *saveData, int species, int level, int
 
     profile = Save_PlayerData_GetProfile(saveData);
     party = SaveArray_Party_Get(saveData);
+    if (Randomizer_IsEnabled()) {
+        species = Randomizer_MapSpecies(Randomizer_GetSeed(saveData), RAND_CTX_GIFT, (u32)ball, (u8)level, (u16)species);
+        form = 0;
+        ability = 0;
+    }
     {
         mon = AllocMonZeroed(heapID);
         ZeroMonData(mon);
@@ -56,6 +62,7 @@ BOOL GiveEgg(enum HeapID heapID, SaveData *saveData, int species, u8 metLocation
 
     profile = Save_PlayerData_GetProfile(saveData);
     party = SaveArray_Party_Get(saveData);
+    species = Randomizer_MapSpecies(Randomizer_GetSeed(saveData), RAND_CTX_GIFT, (u32)maploc, metLocation, (u16)species);
     mon = AllocMonZeroed(HEAP_ID_FIELD3);
     ZeroMonData(mon);
     SetEggStats(mon, species, metLocation, profile, 4, Mapsec_FromTypeAndIndex(mapsecType, maploc));
