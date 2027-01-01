@@ -28,6 +28,7 @@
 #include "sys_vars.h"
 #include "field_terrain.h"
 #include "player_avatar_movement.h"
+#include "randomizer.h"
 #include "field_misc_events.h"
 #include "safari_zone_encounters.h"
 #include "swarm.h"
@@ -52,6 +53,7 @@ typedef struct UnlockedUnown {
 
 typedef struct EncounterGenState {
     u32 playerId;
+    u32 mapId;
     BOOL isRepel;
     BOOL isSweetScent;
     u8 level;
@@ -936,7 +938,10 @@ static BOOL FieldSystem_GenerateRegularEncounter(Pokemon *leadMon, int rodType, 
     if (EncounterGen_DoesRepelSuppressEncounter(level, encounterGen) == TRUE) {
         return FALSE;
     }
-    generateWildNonShinyAndAddToParty(encSlots[slot].species, level, battler, FALSE, encounterGen, leadMon, battleSetup);
+    {
+        u16 species = Randomizer_MapSpecies(encounterGen->playerId, RAND_CTX_WILD, (encounterGen->mapId << 4) | (u32)encType, slot, encSlots[slot].species);
+        generateWildNonShinyAndAddToParty(species, level, battler, FALSE, encounterGen, leadMon, battleSetup);
+    }
     return TRUE;
 }
 
@@ -1404,6 +1409,7 @@ static void EncounterGenState_Init(FieldSystem *fieldSystem, Pokemon *pokemon, c
     }
     encounterGen->pokedex = Save_Pokedex_Get(fieldSystem->saveData);
     encounterGen->playerId = PlayerProfile_GetTrainerID(Save_PlayerData_GetProfile(fieldSystem->saveData));
+    encounterGen->mapId = fieldSystem->location->mapId;
 }
 
 static void FieldSystem_UpdateTurnFrameCounter(FieldSystem *fieldSystem) {
