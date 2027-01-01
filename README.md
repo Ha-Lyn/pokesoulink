@@ -22,7 +22,7 @@ Full rules: [Nuzlocke University — Soul Link Nuzlocke Rules](https://nuzlockeu
 - **Syncs that state with your partner in real time** through a small TCP relay and a PC-side bridge that reads the emulator's memory. You can watch your partner's party and the state of every linked Pokémon live.
 - **Keeps working when the connection drops.** Events queue up locally, are saved in the `.sav`, and are replayed when your partner reconnects.
 - **Runs on ordinary DS emulators** (melonDS, DeSmuME, BizHawk), and the PC tools only need Python 3.10+, with no extra packages.
-- **Optional built-in Pokémon Randomizer:** compile with `RANDOMIZER=1` to randomize wild encounters, NPC trainers, starters (with dynamic Elm machine text), static encounters, gifts, and eggs using the save's Trainer ID as a deterministic seed — keeping original levels and level-up movesets.
+- **Optional built-in Pokémon Randomizer:** compile with `RANDOMIZER=1` to randomize wild encounters (including Safari Zone and Bug-Catching Contest), NPC trainers, starters (with dynamic Elm machine text), static encounters, roamers, gifts, and eggs — keeping original levels and level-up movesets. Supports persisted & synced SoulLink seeds (`[randomizer]` in `soullink.toml` or CLI flags), Similar Strength BST balancing, minimum catch-rate floor, optional legendary ban, and early-game hazard ban.
 
 > 🚧 **In development:** for now the mod tracks and shares the state of both runs, and the players apply the rules themselves (boxing or releasing the linked partner). Applying the Soul Link rules automatically inside the game is in development.
 

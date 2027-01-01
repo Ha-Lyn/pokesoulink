@@ -167,6 +167,8 @@ make soulsilver COMPARE=0 RANDOMIZER=1
 
 To build again **without** the randomizer, omit `RANDOMIZER=1` (or pass `RANDOMIZER=0`). You do not need to run `make clean` when toggling `RANDOMIZER` — only `src/randomizer.o` is rebuilt and relinked.
 
+Randomizer options and seed can be configured via `[randomizer]` in `tools/soullink/soullink.toml` (see `tools/soullink/soullink.example.toml`) or via `bridge.py` CLI flags (`--randomizer-seed`, `--[no-]randomizer-sync-seed`, `--[no-]randomizer-similar-strength`, `--[no-]randomizer-min-catch-rate`, `--[no-]randomizer-ban-legendaries`, `--[no-]randomizer-ban-early-hazards`) and are persisted in the SoulLink save chunk.
+
 #### Windows
 
 If you get an error in saving configuration settings when specifying the license file, you need to add a system environment variable called LM_LICENSE_FILE and point it to the license.dat file. Alternatively, run mwccarm.exe from an Administrator command prompt, PowerShell, or WSL session.
