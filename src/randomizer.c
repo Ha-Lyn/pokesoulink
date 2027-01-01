@@ -21,7 +21,11 @@ static u16 Randomizer_RollSpecies(u32 seed, RandomizerContext ctx, u32 contextId
 }
 
 BOOL Randomizer_IsEnabled(void) {
+#ifdef SOULLINK_RANDOMIZER
     return TRUE;
+#else
+    return FALSE;
+#endif
 }
 
 u32 Randomizer_GetSeed(SaveData *saveData) {

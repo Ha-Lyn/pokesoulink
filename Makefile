@@ -385,3 +385,10 @@ $(BUILD_DIR)/lib/NitroSystem/src/g3d_anm_bca_scale.o: private MWCCVER := 2.0/sp1
 $(BUILD_DIR)/lib/NitroSystem/src/g3d_anm_bca_scale.o: private MWCFLAGS := $(filter-out -ipa file,$(MWCFLAGS))
 $(BUILD_DIR)/lib/NitroSystem/src/g2d_char_canvas_letter.o: private MWCCVER := 2.0/sp2p3
 $(BUILD_DIR)/lib/NitroSystem/src/g2d_char_canvas_letter.o: private MWCFLAGS := $(filter-out -ipa file,$(MWCFLAGS))
+
+RANDOMIZER_STAMP := $(BUILD_DIR)/.randomizer_flag
+$(shell mkdir -p $(BUILD_DIR) && ([ -f $(RANDOMIZER_STAMP) ] && [ "$$(cat $(RANDOMIZER_STAMP))" = "$(RANDOMIZER)" ] || echo "$(RANDOMIZER)" > $(RANDOMIZER_STAMP)))
+$(BUILD_DIR)/src/randomizer.o: $(RANDOMIZER_STAMP)
+ifneq ($(RANDOMIZER),0)
+$(BUILD_DIR)/src/randomizer.o: private MWCFLAGS += -DSOULLINK_RANDOMIZER
+endif
