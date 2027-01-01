@@ -114,10 +114,10 @@ typedef struct SoulLinkRuntimeState {
     u16               desiredPartyLinkIds[PARTY_SIZE];
     u32               desiredPartySyncRev;
     u32               desiredPartyOriginTid;
-    u16               localRandomizerFlags;
-    u32               localRandomizerSeed;
-    BOOL              localRandomizerConfigured;
-    BOOL              randomizerSyncPending;
+    u16 localRandomizerFlags;
+    u32 localRandomizerSeed;
+    BOOL localRandomizerConfigured;
+    BOOL randomizerSyncPending;
     u8                txScratch[SOULLINK_MAX_PAYLOAD];
     u8                rxScratch[SOULLINK_MAX_PAYLOAD];
 } SoulLinkRuntimeState;
@@ -2452,8 +2452,7 @@ static BOOL SoulLink_SendRandomizerSync(void) {
         0u,
         SoulLink_AllocTxSeq(),
         &pkt,
-        sizeof(SoulLinkPayloadRandomizerSync)
-    );
+        sizeof(SoulLinkPayloadRandomizerSync));
     sSoulLinkState.randomizerSyncPending = !sent;
     return sent;
 }
@@ -2481,7 +2480,7 @@ static void SoulLink_HandleRandomizerSync(const u8 *payload, u16 payloadLen) {
                 sSoulLinkState.save.randomizerFlags = newFlags;
                 changed = TRUE;
             }
-            if (pkt.randomizerSeed != 0u && sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
+            if (sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
                 sSoulLinkState.save.randomizerSeed = pkt.randomizerSeed;
                 changed = TRUE;
             }
@@ -2492,8 +2491,7 @@ static void SoulLink_HandleRandomizerSync(const u8 *payload, u16 payloadLen) {
                 }
             }
         } else if ((sSoulLinkState.save.randomizerFlags & RAND_FLAG_SYNC_SEED) == 0u
-                   && pkt.randomizerSeed != 0u
-                   && sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
+            && sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
             sSoulLinkState.save.randomizerSeed = pkt.randomizerSeed;
             SoulLink_MarkDirty();
         }
@@ -2508,10 +2506,15 @@ static void SoulLink_HandleRandomizerSync(const u8 *payload, u16 payloadLen) {
         sSoulLinkState.save.randomizerFlags = newFlags;
         changed = TRUE;
     }
-    if ((newFlags & RAND_FLAG_SYNC_SEED) != 0u
-        && pkt.randomizerSeed != 0u
-        && sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
-        sSoulLinkState.save.randomizerSeed = pkt.randomizerSeed;
+    if ((newFlags & RAND_FLAG_SYNC_SEED) != 0u) {
+        if (pkt.randomizerSeed != 0u
+            && sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
+            sSoulLinkState.save.randomizerSeed = pkt.randomizerSeed;
+            changed = TRUE;
+        }
+    } else if (sSoulLinkState.localRandomizerConfigured
+        && sSoulLinkState.save.randomizerSeed != sSoulLinkState.localRandomizerSeed) {
+        sSoulLinkState.save.randomizerSeed = sSoulLinkState.localRandomizerSeed;
         changed = TRUE;
     }
 
@@ -4162,7 +4165,7 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
     if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_CONFIG_PRESENT) != 0u) {
         u16 newRandFlags = SoulLink_RandomizerFlagsFromBridge(bridgeFlags);
         BOOL randFlagsChanged = (!sSoulLinkState.localRandomizerConfigured
-                                 || newRandFlags != sSoulLinkState.localRandomizerFlags);
+            || newRandFlags != sSoulLinkState.localRandomizerFlags);
 
         sSoulLinkState.localRandomizerConfigured = TRUE;
         sSoulLinkState.localRandomizerFlags = newRandFlags;

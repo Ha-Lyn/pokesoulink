@@ -2680,8 +2680,15 @@ int main(void) {
         _compile_and_run(code, "linked_party_sync")
 
     def test_save_v3_to_v4_migration_and_randomizer_sync(self) -> None:
-        """V3->V4 save migration initializes randomizer defaults, and RANDOMIZER_SYNC propagates seed/flags."""
+        """V3->V4 save migration (including Flash footer validation) and RANDOMIZER_SYNC edge cases."""
         source, types, runtime = self._soullink_base_harness()
+        save_c = (ROOT / "src/save.c").read_text()
+        validate_fn = save_c[
+            save_c.index("static BOOL ValidateExtraChunkWithLegacy(") : save_c.index(
+                "\n}\n", save_c.index("static BOOL ValidateExtraChunkWithLegacy(")
+            )
+            + 3
+        ]
         code = (
             r"""
 #include <assert.h>
@@ -2707,6 +2714,18 @@ static SoulLinkRuntimeState sSoulLinkState;
 static u8 gLastSentType = 0;
 static SoulLinkPayloadRandomizerSync gLastRandPkt;
 static int gRandSentCount = 0;
+static u32 gMockValidChunkSize = 0u;
+static u32 gMockValidSaveNo = 0u;
+
+static BOOL ValidateChunk(SaveData *saveData, void *buf, int idx, u32 size) {
+    (void)saveData; (void)buf; (void)idx;
+    return size == gMockValidChunkSize;
+}
+
+static u32 SaveArray_GetFooterSaveNo(void *buf, u32 size) {
+    (void)buf; (void)size;
+    return gMockValidSaveNo;
+}
 
 static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void *payload, u16 len) {
     (void)flags; (void)seq;
@@ -2718,6 +2737,8 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
     return TRUE;
 }
 """
+            + validate_fn
+            + "\n"
         )
         for name in (
             "AllocTxSeq",
@@ -2732,7 +2753,17 @@ static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void 
         code += _extract_public_fn(source, "u16 SoulLink_GetRandomizerFlags(void)")
         code += r"""
 int main(void) {
-    /* 1. V3 -> V4 migration initializes default randomizer flags and zero seed */
+    /* 1. Flash footer validation accepts V3-sized SoulLink chunks under V4 currentSize */
+    {
+        u8 dummyBuf[16] = {0};
+        u32 saveno = 0u;
+        gMockValidChunkSize = SOULLINK_SAVE_V3_SIZE;
+        gMockValidSaveNo = 42u;
+        assert(ValidateExtraChunkWithLegacy(NULL, dummyBuf, SOULLINK_EXTRA_SAVE_CHUNK_ID, sizeof(SoulLinkSaveData), &saveno) == TRUE);
+        assert(saveno == 42u);
+    }
+
+    /* 2. V3 -> V4 migration initializes default randomizer flags and zero seed */
     {
         SoulLinkSaveData v3 = {0};
         v3.magic = SOULLINK_SAVE_MAGIC;
@@ -2748,7 +2779,7 @@ int main(void) {
         assert(sSoulLinkState.save.effectiveRuleFlags == SL_RULE_LINKED_ENCOUNTERS);
     }
 
-    /* 2. Bridge local config (originTrainerId == 0) updates leader seed/flags and triggers sync */
+    /* 3. Bridge local config (originTrainerId == 0) updates leader seed/flags and triggers sync */
     {
         SoulLinkPayloadRandomizerSync bridgeCfg = {0};
         sSoulLinkState.initialized = TRUE;
@@ -2770,28 +2801,41 @@ int main(void) {
         assert(gLastRandPkt.randomizerSeed == 0x1234ABCDu);
         assert(gLastRandPkt.randomizerFlags == bridgeCfg.randomizerFlags);
         assert(gLastRandPkt.originTrainerId == 100u);
+
+        /* Explicit seed = 0 from bridge clears persisted seed to restore Trainer ID fallback */
+        bridgeCfg.randomizerSeed = 0u;
+        SoulLink_HandleRandomizerSync((const u8 *)&bridgeCfg, sizeof(bridgeCfg));
+        assert(SoulLink_GetRandomizerSeed() == 0u);
     }
 
-    /* 3. Partner (non-leader) adopts leader's seed + flags when RAND_FLAG_SYNC_SEED is set */
+    /* 4. Partner caches local seed 999, adopts leader seed, then restores 999 when sync_seed turns OFF */
     {
+        SoulLinkPayloadRandomizerSync localBridge = {0};
+        SoulLinkPayloadRandomizerSync indep = {0};
         SoulLinkSave_Init(&sSoulLinkState.save);
+        sSoulLinkState.localRandomizerConfigured = FALSE;
+        sSoulLinkState.localRandomizerSeed = 0u;
         sSoulLinkState.save.localTrainerId = 200u;
         sSoulLinkState.save.partnerTrainerId = 100u; /* local > partner => non-leader */
-        sSoulLinkState.save.randomizerSeed = 0xCAFEBABEu;
+
+        /* Bridge sets local seed 999 while partner is online */
+        localBridge.randomizerSeed = 999u;
+        localBridge.randomizerFlags = RAND_FLAGS_DEFAULT;
+        localBridge.originTrainerId = 0u;
+        SoulLink_HandleRandomizerSync((const u8 *)&localBridge, sizeof(localBridge));
+        assert(sSoulLinkState.localRandomizerSeed == 999u);
+
+        /* Leader syncs seed 0x1234ABCD with SYNC_SEED enabled */
         SoulLink_HandleRandomizerSync((const u8 *)&gLastRandPkt, sizeof(gLastRandPkt));
         assert(SoulLink_GetRandomizerSeed() == 0x1234ABCDu);
         assert(SoulLink_GetRandomizerFlags() == gLastRandPkt.randomizerFlags);
-    }
 
-    /* 4. Partner preserves own seed when leader disables RAND_FLAG_SYNC_SEED */
-    {
-        SoulLinkPayloadRandomizerSync indep = {0};
-        sSoulLinkState.save.randomizerSeed = 0xDEADBEEFu;
+        /* Leader disables SYNC_SEED -> follower restores cached local seed 999 */
         indep.randomizerSeed = 0x11112222u;
         indep.randomizerFlags = RAND_FLAG_MIN_CATCH_RATE; /* sync_seed OFF */
         indep.originTrainerId = 100u;
         SoulLink_HandleRandomizerSync((const u8 *)&indep, sizeof(indep));
-        assert(SoulLink_GetRandomizerSeed() == 0xDEADBEEFu);
+        assert(SoulLink_GetRandomizerSeed() == 999u);
         assert(SoulLink_GetRandomizerFlags() == RAND_FLAG_MIN_CATCH_RATE);
     }
     return 0;
