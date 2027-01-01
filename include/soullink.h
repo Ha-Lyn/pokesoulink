@@ -38,16 +38,16 @@
 #define SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING 0x0008u
 
 enum SoulLinkPacketType {
-    SL_PKT_HANDSHAKE       = 1,
-    SL_PKT_FULL_SNAPSHOT   = 2,
-    SL_PKT_PARTY_UPDATE    = 3,
-    SL_PKT_MON_EVENT       = 4,
-    SL_PKT_ACK             = 5,
-    SL_PKT_HEARTBEAT       = 6,
-    SL_PKT_RELAY_STATUS    = 7,
-    SL_PKT_LINK_SYNC       = 8,
-    SL_PKT_ENCOUNTER_SYNC  = 9,
-    SL_PKT_PARTY_SYNC      = 10,
+    SL_PKT_HANDSHAKE = 1,
+    SL_PKT_FULL_SNAPSHOT = 2,
+    SL_PKT_PARTY_UPDATE = 3,
+    SL_PKT_MON_EVENT = 4,
+    SL_PKT_ACK = 5,
+    SL_PKT_HEARTBEAT = 6,
+    SL_PKT_RELAY_STATUS = 7,
+    SL_PKT_LINK_SYNC = 8,
+    SL_PKT_ENCOUNTER_SYNC = 9,
+    SL_PKT_PARTY_SYNC = 10,
     SL_PKT_RANDOMIZER_SYNC = 11
 };
 
@@ -64,11 +64,11 @@ enum SoulLinkPacketType {
 #define SL_RULE_DELETE_EXTRA           0x0002u
 #define SL_RULE_LINKED_PARTY           0x0004u
 
-#define RAND_FLAG_SIMILAR_STRENGTH     0x0001u
-#define RAND_FLAG_BAN_LEGENDARIES      0x0002u
-#define RAND_FLAG_MIN_CATCH_RATE       0x0004u
-#define RAND_FLAG_BAN_EARLY_HAZARDS    0x0008u
-#define RAND_FLAG_SYNC_SEED            0x0010u
+#define RAND_FLAG_SIMILAR_STRENGTH  0x0001u
+#define RAND_FLAG_BAN_LEGENDARIES   0x0002u
+#define RAND_FLAG_MIN_CATCH_RATE    0x0004u
+#define RAND_FLAG_BAN_EARLY_HAZARDS 0x0008u
+#define RAND_FLAG_SYNC_SEED         0x0010u
 #define RAND_FLAGS_MASK \
     (RAND_FLAG_SIMILAR_STRENGTH | RAND_FLAG_BAN_LEGENDARIES | RAND_FLAG_MIN_CATCH_RATE | RAND_FLAG_BAN_EARLY_HAZARDS | RAND_FLAG_SYNC_SEED)
 #define RAND_FLAGS_DEFAULT (RAND_FLAG_SIMILAR_STRENGTH | RAND_FLAG_MIN_CATCH_RATE | RAND_FLAG_SYNC_SEED)
@@ -278,9 +278,9 @@ typedef struct SoulLinkSaveData {
     /* 0x2D22 */ u16  reservedV3;
     /* 0x2D24 */ u8   localEncounters[SOULLINK_ENCOUNTER_BYTES];
     /* 0x2D44 */ u8   partnerEncounters[SOULLINK_ENCOUNTER_BYTES];
-    /* 0x2D64 */ u32  randomizerSeed;
-    /* 0x2D68 */ u16  randomizerFlags;
-    /* 0x2D6A */ u16  reservedV4;
+    /* 0x2D64 */ u32 randomizerSeed;
+    /* 0x2D68 */ u16 randomizerFlags;
+    /* 0x2D6A */ u16 reservedV4;
 } SoulLinkSaveData; // 0x2D6C (11628) bytes <= 0x2F00
 
 u32 SoulLinkSave_sizeof(void);
