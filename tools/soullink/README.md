@@ -56,7 +56,7 @@ python3 tools/soullink/bridge.py
 - **Auto-discovery:** without `--config`, the scripts check `SOULLINK_CONFIG`, then `./soullink.toml`, and finally `tools/soullink/soullink.toml`.
 - **Dedicated flags:** use `--config path/to/file.toml` to load a specific file, or `--no-config` to ignore any local `soullink.toml`.
 
-#### `[randomizer]` Section (ROMs built with `RANDOMIZER=1`)
+#### `[randomizer]` Section (ROMs built with `RANDOMIZER=1` and/or `RANDOMIZER_ITEMS=1`)
 
 ```toml
 [randomizer]
@@ -66,6 +66,7 @@ similar_strength = true   # Balance randomized species by similar Base Stat Tota
 min_catch_rate = true     # Apply a minimum catch rate floor (45) in battle
 ban_legendaries = false   # Ban legendaries/mythicals in normal encounters (legendary->legendary on statics/roamers)
 ban_early_hazards = false # Ban Shedinja, Ditto, Unown, Smeargle, and Wobbuffet
+randomize_items = true    # Randomize overworld Item Balls and Hidden Items on RANDOMIZER_ITEMS=1 ROMs
 ```
 
 All keys above also have matching `bridge.py` CLI flags: `--randomizer-seed`, `--[no-]randomizer-sync-seed`, `--[no-]randomizer-similar-strength`, `--[no-]randomizer-min-catch-rate`, `--[no-]randomizer-ban-legendaries`, and `--[no-]randomizer-ban-early-hazards`. The resolved seed and flags are persisted inside the SoulLink save chunk.
