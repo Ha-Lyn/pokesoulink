@@ -359,6 +359,7 @@ Static main
     Object src/swarm.o
     Object src/soullink.o
     Object src/soullink_transport_mailbox.o
+    Object src/randomizer.o
 
     ### Vendor libraries ###
     Object asm/middleware.o
