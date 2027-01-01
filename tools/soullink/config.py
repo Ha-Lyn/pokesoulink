@@ -501,17 +501,24 @@ def parse_randomizer_seed(value: Any, key: str = "randomizer.seed") -> int:
         text = value.strip()
         if not text:
             return 0
-        try:
-            parsed = int(text, 0)
-        except ValueError:
-            h = 0x811C9DC5
-            for b in text.encode("utf-8"):
-                h ^= b
-                h = (h * 0x01000193) & 0xFFFFFFFF
-            return h if h != 0 else 1
-        if parsed < 0 or parsed > 0xFFFFFFFF:
-            raise ConfigError(f"'{key}' must be between 0 and {0xFFFFFFFF}, got {parsed}")
-        return parsed
+        parsed: Optional[int] = None
+        unsigned = text[1:] if text[0] in ("+", "-") else text
+        if unsigned.isdigit():
+            parsed = int(text, 10)
+        elif unsigned.lower().startswith("0x") and len(unsigned) > 2:
+            try:
+                parsed = int(text, 16)
+            except ValueError:
+                parsed = None
+        if parsed is not None:
+            if parsed < 0 or parsed > 0xFFFFFFFF:
+                raise ConfigError(f"'{key}' must be between 0 and {0xFFFFFFFF}, got {parsed}")
+            return parsed
+        h = 0x811C9DC5
+        for b in text.encode("utf-8"):
+            h ^= b
+            h = (h * 0x01000193) & 0xFFFFFFFF
+        return h if h != 0 else 1
     raise ConfigError(f"'{key}' must be an integer or string, got {type(value).__name__}")
 
 

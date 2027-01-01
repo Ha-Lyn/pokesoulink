@@ -388,6 +388,12 @@ ban_early_hazards = true
             self.assertFalse(plain_args.randomizer_ban_legendaries)
             self.assertFalse(plain_args.randomizer_ban_early_hazards)
 
+            # Zero-padded decimal strings parse as base-10 integers matching decimal/hex equivalents
+            dec_args = parse_bridge_args(["--no-config", "--randomizer-seed", "0123"])
+            hex_args = parse_bridge_args(["--no-config", "--randomizer-seed", "0x7b"])
+            self.assertEqual(dec_args.randomizer_seed, 123)
+            self.assertEqual(hex_args.randomizer_seed, 123)
+
             bad_rand = Path(tmp) / "bad_rand.toml"
             bad_rand.write_text("[randomizer]\nseed = -1\n", encoding="utf-8")
             with self.assertRaises(ConfigError):

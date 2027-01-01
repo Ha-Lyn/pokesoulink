@@ -849,6 +849,7 @@ class SoulLinkBridge:
         self._last_rom_heartbeat: Optional[int] = None
         self._rom_save_flush_failed = False
         self._awaiting_room_handshake: Optional[str] = None
+        self._randomizer_config_pending: bool = False
         self._silent_close_writer: Optional[asyncio.StreamWriter] = None
         self._fast_reconnect_writer: Optional[asyncio.StreamWriter] = None
 
@@ -923,8 +924,11 @@ class SoulLinkBridge:
     def _inject_randomizer_config(self) -> None:
         if not self.randomizer_configured:
             return
+        self._randomizer_config_pending = True
+
+    def _build_randomizer_config_frame(self) -> bytes:
         self._synth_status_seq = (self._synth_status_seq + 1) & 0xFFFF
-        frame = pack_packet(
+        return pack_packet(
             RandomizerSyncPayload(
                 randomizer_seed=self.randomizer_seed,
                 randomizer_flags=self._current_randomizer_flags(),
@@ -934,7 +938,6 @@ class SoulLinkBridge:
             seq=self._synth_status_seq,
             flags=0,
         )
-        self._queue_rx_frame(frame)
 
     def _sync_bridge_flags(self) -> None:
         if not self.backend.is_attached:
@@ -1015,9 +1018,13 @@ class SoulLinkBridge:
         """Write pending RX frames into `mailbox.rxBuf`, advancing `rxWriteIdx`."""
         if (
             not self.backend.is_attached
-            or not self._rx_pending
             or self._awaiting_room_handshake is not None
         ):
+            return 0
+        if self._randomizer_config_pending:
+            self._rx_pending.appendleft(self._build_randomizer_config_frame())
+            self._randomizer_config_pending = False
+        if not self._rx_pending:
             return 0
         written_count = 0
         rx_write = self.backend.read_u32(SL_MB_OFF_RX_WRITE_IDX)
