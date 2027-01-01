@@ -1,5 +1,6 @@
 #include "randomizer.h"
 
+#include "constants/items.h"
 #include "constants/species.h"
 
 #include "filesystem.h"
@@ -11,6 +12,9 @@
 static u16 sBstCache[MAX_SPECIES + 1];
 static BOOL sBstCacheReady = FALSE;
 static u16 sCandidatePool[MAX_SPECIES];
+static u16 sFieldItemPool[ITEMS_COUNT];
+static u16 sFieldItemPoolCount = 0u;
+static BOOL sFieldItemPoolReady = FALSE;
 
 static u32 Randomizer_Hash32(u32 x) {
     x += 0x9E3779B9u;
@@ -205,6 +209,87 @@ BOOL Randomizer_IsEnabled(void) {
 #else
     return FALSE;
 #endif
+}
+
+BOOL Randomizer_IsItemsEnabled(void) {
+#ifdef SOULLINK_RANDOMIZER_ITEMS
+    return (Randomizer_GetFlags() & RAND_FLAG_ITEMS) != 0u;
+#else
+    return FALSE;
+#endif
+}
+
+static BOOL Randomizer_IsFieldItemProtected(u16 itemId) {
+    if (itemId >= ITEM_HM01 && itemId <= ITEM_HM08) {
+        return TRUE;
+    }
+    if (itemId >= ITEM_EXPLORER_KIT) {
+        if ((itemId >= ITEM_FAST_BALL && itemId <= ITEM_MOON_BALL) || itemId == ITEM_RAGECANDYBAR) {
+            return FALSE;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static BOOL Randomizer_IsFieldItemCandidateAllowed(u16 itemId) {
+    if (itemId >= ITEM_FAST_BALL && itemId <= ITEM_MOON_BALL) {
+        return TRUE;
+    }
+    if (itemId == ITEM_RAGECANDYBAR) {
+        return TRUE;
+    }
+    if (itemId < ITEM_MIN || itemId > ITEM_TM92) {
+        return FALSE;
+    }
+    if (itemId == ITEM_SAFARI_BALL || itemId == ITEM_CHERISH_BALL) {
+        return FALSE;
+    }
+    if (itemId == ITEM_ODD_KEYSTONE || itemId == ITEM_GRISEOUS_ORB) {
+        return FALSE;
+    }
+    if (itemId >= ITEM_UNUSED_113 && itemId <= ITEM_UNUSED_134) {
+        return FALSE;
+    }
+    if (itemId >= ITEM_GRASS_MAIL && itemId <= ITEM_BRICK_MAIL) {
+        return FALSE;
+    }
+    return TRUE;
+}
+
+static void Randomizer_EnsureFieldItemPool(void) {
+    u16 itemId;
+
+    if (sFieldItemPoolReady) {
+        return;
+    }
+
+    sFieldItemPoolCount = 0u;
+    for (itemId = ITEM_MIN; itemId <= ITEM_MAX; itemId++) {
+        if (Randomizer_IsFieldItemCandidateAllowed(itemId)) {
+            sFieldItemPool[sFieldItemPoolCount++] = itemId;
+        }
+    }
+    sFieldItemPoolReady = TRUE;
+}
+
+u16 Randomizer_MapFieldItem(u32 seed, RandomizerContext ctx, u32 itemIndex, u16 origItem) {
+    u32 h;
+
+    if (!Randomizer_IsItemsEnabled() || origItem == ITEM_NONE || origItem > ITEM_MAX) {
+        return origItem;
+    }
+    if (Randomizer_IsFieldItemProtected(origItem)) {
+        return origItem;
+    }
+
+    Randomizer_EnsureFieldItemPool();
+    if (sFieldItemPoolCount == 0u) {
+        return origItem;
+    }
+
+    h = Randomizer_ComputeHash(seed, ctx, itemIndex, 0u, origItem, 0u);
+    return sFieldItemPool[h % (u32)sFieldItemPoolCount];
 }
 
 u32 Randomizer_GetSeed(SaveData *saveData) {

@@ -71,7 +71,7 @@ delete_extra_route_catches = false
 linked_party = false
 
 [randomizer]
-# Apenas usado em ROMs compiladas com `RANDOMIZER=1` (e persistido no save do SoulLink).
+# Apenas usado em ROMs compiladas com `RANDOMIZER=1` e/ou `RANDOMIZER_ITEMS=1` (persistido no save do SoulLink).
 # Seed do randomizer: inteiro 32-bit, hex ("0x1234ABCD"), texto ("johto-2026") ou
 # 0 / "" para derivar automaticamente do Trainer ID (do líder quando `sync_seed = true`).
 seed = 0
@@ -85,3 +85,5 @@ min_catch_rate = true
 ban_legendaries = false
 # Banir espécies problemáticas no início do jogo (Shedinja, Ditto, Unown, Smeargle, Wobbuffet).
 ban_early_hazards = false
+# Randomizar itens espalhados pelo mapa (Item Balls visíveis + Hidden Items) em ROMs com `RANDOMIZER_ITEMS=1`.
+randomize_items = true

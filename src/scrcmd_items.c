@@ -1,8 +1,11 @@
 #include "constants/items.h"
+#include "constants/std_script.h"
 
 #include "bag.h"
 #include "field_system.h"
+#include "randomizer.h"
 #include "scrcmd.h"
+#include "script_manager.h"
 
 extern BOOL ItemIsTMOrHM(u16 item_id);
 
@@ -35,8 +38,21 @@ BOOL ScrCmd_HasSpaceForItem(ScriptContext *ctx) {
     u16 item_id = ScriptGetVar(ctx);
     u16 quantity = ScriptGetVar(ctx);
     u16 *ret_ptr = ScriptGetVarPointer(ctx);
+    Bag *bag;
 
-    Bag *bag = Save_Bag_Get(sav_ptr->saveData);
+    if (Randomizer_IsItemsEnabled()) {
+        u16 *activeScript = FieldSysGetAttrAddr(sav_ptr, SCRIPTENV_ACTIVE_SCRIPT_NUMBER);
+        if (activeScript != NULL && *activeScript >= _std_item_ball && *activeScript < _std_hidden_item) {
+            u16 *var8004 = FieldSysGetAttrAddr(sav_ptr, SCRIPTENV_SPECIAL_VAR_8004);
+            u32 seed = Randomizer_GetSeed(sav_ptr->saveData);
+            item_id = Randomizer_MapFieldItem(seed, RAND_CTX_ITEM_BALL, (u32)(*activeScript - _std_item_ball), item_id);
+            if (var8004 != NULL) {
+                *var8004 = item_id;
+            }
+        }
+    }
+
+    bag = Save_Bag_Get(sav_ptr->saveData);
     *ret_ptr = Bag_HasSpaceForItem(bag, item_id, quantity, HEAP_ID_FIELD1);
 
     return FALSE;

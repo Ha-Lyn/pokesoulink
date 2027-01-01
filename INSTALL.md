@@ -153,19 +153,23 @@ At the end of building each of these, there is a checksum verification step. Thi
 
 #### Randomizer
 
-The built-in runtime Pokémon randomizer is **disabled by default** (`RANDOMIZER=0`). To compile a ROM with the randomizer enabled, append `RANDOMIZER=1` (along with `COMPARE=0`):
+The built-in runtime randomizer is **disabled by default** (`RANDOMIZER=0`, `RANDOMIZER_ITEMS=0`). You can enable Pokémon randomization (`RANDOMIZER=1`), field item randomization (`RANDOMIZER_ITEMS=1`, covering both visible Item Balls and Hidden Items), or both independently (along with `COMPARE=0`):
 
 ```sh
 # Linux / Windows
 make COMPARE=0 RANDOMIZER=1
-make soulsilver COMPARE=0 RANDOMIZER=1
+make COMPARE=0 RANDOMIZER_ITEMS=1
+make COMPARE=0 RANDOMIZER=1 RANDOMIZER_ITEMS=1
+make soulsilver COMPARE=0 RANDOMIZER=1 RANDOMIZER_ITEMS=1
 
 # macOS
 ./scripts/build.sh COMPARE=0 RANDOMIZER=1
-./scripts/build.sh GAME_VERSION=SOULSILVER COMPARE=0 RANDOMIZER=1
+./scripts/build.sh COMPARE=0 RANDOMIZER_ITEMS=1
+./scripts/build.sh COMPARE=0 RANDOMIZER=1 RANDOMIZER_ITEMS=1
+./scripts/build.sh GAME_VERSION=SOULSILVER COMPARE=0 RANDOMIZER=1 RANDOMIZER_ITEMS=1
 ```
 
-To build again **without** the randomizer, omit `RANDOMIZER=1` (or pass `RANDOMIZER=0`). You do not need to run `make clean` when toggling `RANDOMIZER` — only `src/randomizer.o` is rebuilt and relinked.
+To build again **without** either randomizer, omit the flag (or pass `=0`). You do not need to run `make clean` when toggling `RANDOMIZER` or `RANDOMIZER_ITEMS` — only `src/randomizer.o` is rebuilt and relinked.
 
 ##### Configuring the Randomizer (`soullink.toml` / CLI)
 
@@ -179,6 +183,7 @@ similar_strength = true   # Balance randomized species by similar Base Stat Tota
 min_catch_rate = true     # Apply a minimum catch rate floor (45) in battle
 ban_legendaries = false   # Ban legendaries/mythicals in normal encounters (legendary->legendary on statics/roamers)
 ban_early_hazards = false # Ban Shedinja, Ditto, Unown, Smeargle, and Wobbuffet
+randomize_items = true    # Randomize field items (Item Balls + Hidden Items) on RANDOMIZER_ITEMS=1 ROMs
 ```
 
 | TOML key (`[randomizer]`) | Default | `bridge.py` CLI flag | Description |
@@ -189,6 +194,7 @@ ban_early_hazards = false # Ban Shedinja, Ditto, Unown, Smeargle, and Wobbuffet
 | `min_catch_rate` | `true` | `--[no-]randomizer-min-catch-rate` | Enforce a minimum catch rate of `45` in battle (including Safari Zone). |
 | `ban_legendaries` | `false` | `--[no-]randomizer-ban-legendaries` | Exclude legendaries/mythicals from regular pools; map legendary → legendary on statics/roamers. |
 | `ban_early_hazards` | `false` | `--[no-]randomizer-ban-early-hazards` | Exclude Shedinja, Ditto, Unown, Smeargle, and Wobbuffet from non-legendary pools. |
+| `randomize_items` | `true` | `--[no-]randomizer-items` | Randomize overworld Item Balls and Hidden Items (preserves HMs and Key Items; excludes Mail/unused/event-only balls). |
 
 The resolved seed and flags are persisted inside the SoulLink save chunk (`.sav`) and synced automatically when both players connect.
 

@@ -388,7 +388,12 @@ $(BUILD_DIR)/lib/NitroSystem/src/g2d_char_canvas_letter.o: private MWCFLAGS := $
 
 RANDOMIZER_STAMP := $(BUILD_DIR)/.randomizer_flag
 $(shell mkdir -p $(BUILD_DIR) && ([ -f $(RANDOMIZER_STAMP) ] && [ "$$(cat $(RANDOMIZER_STAMP))" = "$(RANDOMIZER)" ] || echo "$(RANDOMIZER)" > $(RANDOMIZER_STAMP)))
-$(BUILD_DIR)/src/randomizer.o: $(RANDOMIZER_STAMP)
+RANDOMIZER_ITEMS_STAMP := $(BUILD_DIR)/.randomizer_items_flag
+$(shell mkdir -p $(BUILD_DIR) && ([ -f $(RANDOMIZER_ITEMS_STAMP) ] && [ "$$(cat $(RANDOMIZER_ITEMS_STAMP))" = "$(RANDOMIZER_ITEMS)" ] || echo "$(RANDOMIZER_ITEMS)" > $(RANDOMIZER_ITEMS_STAMP)))
+$(BUILD_DIR)/src/randomizer.o: $(RANDOMIZER_STAMP) $(RANDOMIZER_ITEMS_STAMP)
 ifneq ($(RANDOMIZER),0)
 $(BUILD_DIR)/src/randomizer.o: private MWCFLAGS += -DSOULLINK_RANDOMIZER
+endif
+ifneq ($(RANDOMIZER_ITEMS),0)
+$(BUILD_DIR)/src/randomizer.o: private MWCFLAGS += -DSOULLINK_RANDOMIZER_ITEMS
 endif

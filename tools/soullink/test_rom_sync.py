@@ -455,6 +455,7 @@ enum {
 #define SL_BRIDGE_FLAG_RAND_MIN_CATCH_RATE    0x00080000u
 #define SL_BRIDGE_FLAG_RAND_BAN_EARLY_HAZARDS 0x00100000u
 #define SL_BRIDGE_FLAG_RAND_SYNC_SEED         0x00200000u
+#define SL_BRIDGE_FLAG_RAND_ITEMS             0x00400000u
 #define SOULLINK_SCAN_INTERVAL_FRAMES      20u
 #define SOULLINK_HEARTBEAT_INTERVAL_FRAMES 180u
 #define SOULLINK_OUTBOX_RETRY_FRAMES       90u
@@ -2776,7 +2777,29 @@ int main(void) {
         assert(sSoulLinkState.save.version == SOULLINK_SAVE_VERSION);
         assert(sSoulLinkState.save.randomizerSeed == 0u);
         assert(sSoulLinkState.save.randomizerFlags == RAND_FLAGS_DEFAULT);
+        assert((sSoulLinkState.save.reservedV4 & SL_SAVE_V4_FLAG_ITEMS_INIT) != 0u);
         assert(sSoulLinkState.save.effectiveRuleFlags == SL_RULE_LINKED_ENCOUNTERS);
+    }
+
+    /* 2b. Pre-feature V4 save upgrades to enable RAND_FLAG_ITEMS; explicit opt-out is preserved */
+    {
+        SoulLinkSaveData preV4 = {0};
+        SoulLinkSaveData optOutV4 = {0};
+
+        preV4.magic = SOULLINK_SAVE_MAGIC;
+        preV4.version = SOULLINK_SAVE_VERSION;
+        preV4.localTrainerId = 100u;
+        preV4.randomizerFlags = (u16)(RAND_FLAG_SIMILAR_STRENGTH | RAND_FLAG_MIN_CATCH_RATE | RAND_FLAG_SYNC_SEED);
+        preV4.reservedV4 = 0u;
+        SoulLink_CopyValidatedSave(&preV4);
+        assert((sSoulLinkState.save.randomizerFlags & RAND_FLAG_ITEMS) != 0u);
+        assert((sSoulLinkState.save.reservedV4 & SL_SAVE_V4_FLAG_ITEMS_INIT) != 0u);
+
+        optOutV4 = preV4;
+        optOutV4.reservedV4 = SL_SAVE_V4_FLAG_ITEMS_INIT;
+        SoulLink_CopyValidatedSave(&optOutV4);
+        assert((sSoulLinkState.save.randomizerFlags & RAND_FLAG_ITEMS) == 0u);
+        assert((sSoulLinkState.save.reservedV4 & SL_SAVE_V4_FLAG_ITEMS_INIT) != 0u);
     }
 
     /* 3. Bridge local config (originTrainerId == 0) updates leader seed/flags and triggers sync */
@@ -2842,3 +2865,132 @@ int main(void) {
 }
 """
         _compile_and_run(code, "save_v3_v4_randomizer_sync")
+
+    def test_field_item_randomizer(self) -> None:
+        rand_header = (ROOT / "include/randomizer.h").read_text()
+        rand_source = (ROOT / "src/randomizer.c").read_text()
+        ctx_enum = rand_header[
+            rand_header.index("typedef enum RandomizerContext") : rand_header.index("#define RAND_MIN_CATCH_RATE_FLOOR")
+        ]
+
+        def extract_rand(signature: str) -> str:
+            start = rand_source.index("\n" + signature)
+            return rand_source[start : rand_source.index("\n}", start) + 2] + "\n"
+
+        rand_fns = (
+            extract_rand("static u32 Randomizer_Hash32(")
+            + extract_rand("static u32 Randomizer_ComputeHash(")
+            + extract_rand("BOOL Randomizer_IsItemsEnabled(")
+            + extract_rand("static BOOL Randomizer_IsFieldItemProtected(")
+            + extract_rand("static BOOL Randomizer_IsFieldItemCandidateAllowed(")
+            + extract_rand("static void Randomizer_EnsureFieldItemPool(")
+            + extract_rand("u16 Randomizer_MapFieldItem(")
+        )
+
+        # 1. With SOULLINK_RANDOMIZER_ITEMS enabled
+        code_on = (
+            r"""
+#include <assert.h>
+#include <stdint.h>
+#include "constants/items.h"
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef int BOOL;
+enum { FALSE = 0, TRUE = 1 };
+#define RAND_FLAG_ITEMS 0x0020u
+#define SOULLINK_RANDOMIZER_ITEMS 1
+static u16 gFlags = RAND_FLAG_ITEMS;
+static u16 Randomizer_GetFlags(void) { return gFlags; }
+static u16 sFieldItemPool[ITEMS_COUNT];
+static u16 sFieldItemPoolCount = 0u;
+static BOOL sFieldItemPoolReady = FALSE;
+"""
+            + ctx_enum
+            + rand_fns
+            + r"""
+int main(void) {
+    u32 idx;
+    u16 firstRoll;
+    u16 diffCount = 0u;
+
+    /* Respects runtime RAND_FLAG_ITEMS */
+    assert(Randomizer_IsItemsEnabled() == TRUE);
+    gFlags = 0u;
+    assert(Randomizer_IsItemsEnabled() == FALSE);
+    assert(Randomizer_MapFieldItem(0x12345678u, RAND_CTX_ITEM_BALL, 0u, ITEM_POTION) == ITEM_POTION);
+    gFlags = RAND_FLAG_ITEMS;
+    assert(Randomizer_IsItemsEnabled() == TRUE);
+
+    /* Never randomizes HMs (including HM07 Waterfall) or Key Items (including Coin Case) */
+    for (idx = ITEM_HM01; idx <= ITEM_HM08; idx++) {
+        assert(Randomizer_MapFieldItem(0x12345678u, RAND_CTX_ITEM_BALL, idx, (u16)idx) == (u16)idx);
+    }
+    assert(Randomizer_MapFieldItem(0x12345678u, RAND_CTX_ITEM_BALL, 58u, ITEM_COIN_CASE) == ITEM_COIN_CASE);
+    assert(Randomizer_MapFieldItem(0x12345678u, RAND_CTX_HIDDEN_ITEM, 10u, ITEM_EXPLORER_KIT) == ITEM_EXPLORER_KIT);
+    assert(Randomizer_MapFieldItem(0x12345678u, RAND_CTX_ITEM_BALL, 0u, ITEM_NONE) == ITEM_NONE);
+
+    /* Deterministic for identical inputs */
+    firstRoll = Randomizer_MapFieldItem(0xCAFEBABEu, RAND_CTX_ITEM_BALL, 0u, ITEM_POTION);
+    assert(firstRoll == Randomizer_MapFieldItem(0xCAFEBABEu, RAND_CTX_ITEM_BALL, 0u, ITEM_POTION));
+
+    /* All rolled items across item balls and hidden items are valid, safe, and exclude Mail/unused/HM/Key/minigame balls */
+    for (idx = 0u; idx < 300u; idx++) {
+        u16 ballItem = Randomizer_MapFieldItem(0xCAFEBABEu, RAND_CTX_ITEM_BALL, idx, ITEM_POTION);
+        u16 hiddenItem = Randomizer_MapFieldItem(0xCAFEBABEu, RAND_CTX_HIDDEN_ITEM, idx, ITEM_NUGGET);
+        u16 pair[2] = { ballItem, hiddenItem };
+        int k;
+        if (ballItem != firstRoll) {
+            diffCount++;
+        }
+        for (k = 0; k < 2; k++) {
+            u16 it = pair[k];
+            assert(it >= ITEM_MIN && it <= ITEM_MAX);
+            assert(it != ITEM_SAFARI_BALL && it != ITEM_CHERISH_BALL);
+            assert(it != ITEM_SPORT_BALL && it != ITEM_PARK_BALL);
+            assert(it != ITEM_ODD_KEYSTONE && it != ITEM_GRISEOUS_ORB);
+            assert(!(it >= ITEM_UNUSED_113 && it <= ITEM_UNUSED_134));
+            assert(!(it >= ITEM_GRASS_MAIL && it <= ITEM_BRICK_MAIL));
+            assert(!(it >= ITEM_HM01 && it <= ITEM_HM08));
+            if (it >= ITEM_EXPLORER_KIT) {
+                assert((it >= ITEM_FAST_BALL && it <= ITEM_MOON_BALL) || it == ITEM_RAGECANDYBAR);
+            }
+        }
+    }
+    assert(diffCount > 100u);
+    assert(sFieldItemPoolCount == 389u);
+    return 0;
+}
+"""
+        )
+        _compile_and_run(code_on, "field_item_randomizer_on")
+
+        # 2. Without SOULLINK_RANDOMIZER_ITEMS, always disabled even when RAND_FLAG_ITEMS is set
+        code_off = (
+            r"""
+#include <assert.h>
+#include <stdint.h>
+#include "constants/items.h"
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef int BOOL;
+enum { FALSE = 0, TRUE = 1 };
+#define RAND_FLAG_ITEMS 0x0020u
+static u16 Randomizer_GetFlags(void) { return RAND_FLAG_ITEMS; }
+static u16 sFieldItemPool[ITEMS_COUNT];
+static u16 sFieldItemPoolCount = 0u;
+static BOOL sFieldItemPoolReady = FALSE;
+"""
+            + ctx_enum
+            + rand_fns
+            + r"""
+int main(void) {
+    assert(Randomizer_IsItemsEnabled() == FALSE);
+    assert(Randomizer_MapFieldItem(0xCAFEBABEu, RAND_CTX_ITEM_BALL, 0u, ITEM_POTION) == ITEM_POTION);
+    assert(Randomizer_MapFieldItem(0xCAFEBABEu, RAND_CTX_HIDDEN_ITEM, 1u, ITEM_NUGGET) == ITEM_NUGGET);
+    return 0;
+}
+"""
+        )
+        _compile_and_run(code_off, "field_item_randomizer_off")
