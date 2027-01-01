@@ -10,6 +10,7 @@
 #include "map_events.h"
 #include "map_header.h"
 #include "map_object.h"
+#include "randomizer.h"
 #include "save_vars_flags.h"
 #include "script_manager.h"
 #include "task.h"
@@ -168,7 +169,11 @@ void SetupScriptEngine(FieldSystem *fieldSystem, ScriptEnvironment *env, u16 scr
         *varLastInteracted = MapObject_GetID(lastInteracted);
     }
     if (script >= _std_hidden_item && script <= _std_safari - 1) {
-        GetHiddenItemParams(env, script);
+        if (GetHiddenItemParams(env, script) && Randomizer_IsItemsEnabled()) {
+            u16 *var8000 = FieldSysGetAttrAddrInternal(env, SCRIPTENV_SPECIAL_VAR_8000);
+            u32 seed = Randomizer_GetSeed(fieldSystem->saveData);
+            *var8000 = Randomizer_MapFieldItem(seed, RAND_CTX_HIDDEN_ITEM, (u32)HiddenItemScriptNoToHiddenItemIdx(script), *var8000);
+        }
     }
 }
 
