@@ -53,6 +53,7 @@ typedef struct UnlockedUnown {
 
 typedef struct EncounterGenState {
     u32 playerId;
+    u32 randomizerSeed;
     u32 mapId;
     BOOL isRepel;
     BOOL isSweetScent;
@@ -109,7 +110,7 @@ static BOOL DoesAbilitySuppressEncounter(EncounterGenState *encounterGen, Pokemo
 static void FieldSystem_CreateBattleSetupForWildBattle(FieldSystem *fieldSystem, u8 encounterCtx, BattleSetup **pBattleSetup);
 static BOOL EncounterGen_DoesRepelSuppressEncounter(u8 roamerLevel, EncounterGenState *encounterGen);
 static BOOL EncounterGen_CanGenerateUnownEncounter(EncounterGenState *encounterGen);
-static void initRoamingWildmon(u32 otId, Roamer *roamer, BattleSetup *battleSetup);
+static void initRoamingWildmon(u32 otId, u32 randSeed, Roamer *roamer, BattleSetup *battleSetup);
 static BOOL getRandomActiveRoamerInCurrMap(FieldSystem *fieldSystem, Roamer **pRoamer);
 static BOOL hasCaughtUnownForm(Pokedex *pokedex, u8 numForms, u8 targetForm);
 static u8 EncounterGen_ChooseUnownForm(EncounterGenState *encounterGen);
@@ -272,7 +273,7 @@ BOOL FieldSystem_PerformLandOrSurfEncounterCheck(FieldSystem *fieldSystem) {
         if (!EncounterGen_DoesRepelSuppressEncounter(GetRoamerData(roamer, ROAMER_DATA_LEVEL), &encounterGen)) {
             battleSetup = BattleSetup_New(HEAP_ID_FIELD2, BATTLE_TYPE_ROAMER);
             BattleSetup_InitFromFieldSystem(battleSetup, fieldSystem);
-            initRoamingWildmon(encounterGen.playerId, roamer, battleSetup);
+            initRoamingWildmon(encounterGen.playerId, encounterGen.randomizerSeed, roamer, battleSetup);
             FieldSystem_StartWildEncounter(fieldSystem, battleSetup);
             return TRUE;
         }
@@ -445,7 +446,7 @@ BOOL FieldSystem_PerformSweetScentEncounterCheck(FieldSystem *fieldSystem, TaskM
     if (!followerFlag && getRandomActiveRoamerInCurrMap(fieldSystem, &roamer)) {
         battleSetup = BattleSetup_New(HEAP_ID_FIELD2, BATTLE_TYPE_ROAMER);
         BattleSetup_InitFromFieldSystem(battleSetup, fieldSystem);
-        initRoamingWildmon(encounterGen.playerId, roamer, battleSetup);
+        initRoamingWildmon(encounterGen.playerId, encounterGen.randomizerSeed, roamer, battleSetup);
         FieldSystem_StartForcedWildBattle(fieldSystem, taskManager, battleSetup);
         return TRUE;
     }
@@ -939,7 +940,7 @@ static BOOL FieldSystem_GenerateRegularEncounter(Pokemon *leadMon, int rodType, 
         return FALSE;
     }
     {
-        u16 species = Randomizer_MapSpecies(encounterGen->playerId, RAND_CTX_WILD, (encounterGen->mapId << 4) | (u32)encType, slot, encSlots[slot].species);
+        u16 species = Randomizer_MapSpecies(encounterGen->randomizerSeed, RAND_CTX_WILD, (encounterGen->mapId << 4) | (u32)encType, slot, encSlots[slot].species);
         generateWildNonShinyAndAddToParty(species, level, battler, FALSE, encounterGen, leadMon, battleSetup);
     }
     return TRUE;
@@ -979,7 +980,7 @@ static BOOL FieldSystem_GenerateSafariEncounter(FieldSystem *fieldSystem, Pokemo
     if (encType == ENCOUNTER_TYPE_LAND) {
         slot = ApplyAbilityEffectToSlotLevel(encSlots, NUM_ENCOUNTERS_SAFARI, encounterGen, slot);
     }
-    species = encSlots[slot].species;
+    species = Randomizer_MapSpecies(encounterGen->randomizerSeed, RAND_CTX_SAFARI, ((u32)area << 4) | (u32)encType, slot, encSlots[slot].species);
     level = encSlots[slot].maxLevel;
     if (DoesAbilitySuppressEncounter(encounterGen, leadMon, level) || EncounterGen_DoesRepelSuppressEncounter(level, encounterGen) == TRUE) {
         Heap_Free(encSlots);
@@ -998,7 +999,10 @@ static BOOL FieldSystem_GenerateBugContestEncounter_Internal(FieldSystem *fieldS
         return FALSE;
     }
 
-    generateWildNonShinyAndAddToParty(encSlot->species, encSlot->maxLevel, battler, TRUE, encounterGen, leadMon, battleSetup);
+    {
+        u16 species = Randomizer_MapSpecies(encounterGen->randomizerSeed, RAND_CTX_BUG_CONTEST, encounterGen->mapId, 0, encSlot->species);
+        generateWildNonShinyAndAddToParty(species, encSlot->maxLevel, battler, TRUE, encounterGen, leadMon, battleSetup);
+    }
     Heap_Free(encSlot);
     return TRUE;
 }
@@ -1213,9 +1217,10 @@ static BOOL EncounterGen_CanGenerateUnownEncounter(EncounterGenState *encounterG
     return FALSE;
 }
 
-static void initRoamingWildmon(u32 otId, Roamer *roamer, BattleSetup *battleSetup) {
+static void initRoamingWildmon(u32 otId, u32 randSeed, Roamer *roamer, BattleSetup *battleSetup) {
     Pokemon *pokemon = AllocMonZeroed(HEAP_ID_FIELD1);
-    u32 species = GetRoamerData(roamer, ROAMER_DATA_SPECIES);
+    u32 origSpecies = GetRoamerData(roamer, ROAMER_DATA_SPECIES);
+    u32 species = Randomizer_MapSpecies(randSeed, RAND_CTX_ROAMER, origSpecies, 0, (u16)origSpecies);
     u8 level = GetRoamerData(roamer, ROAMER_DATA_LEVEL);
     u32 ivs = GetRoamerData(roamer, ROAMER_DATA_IVS);
     u32 pid = GetRoamerData(roamer, ROAMER_DATA_PERSONALITY);
@@ -1223,6 +1228,12 @@ static void initRoamingWildmon(u32 otId, Roamer *roamer, BattleSetup *battleSetu
     u16 hp = GetRoamerData(roamer, ROAMER_DATA_HP);
 
     CreateMonWithFixedIVs(pokemon, species, level, ivs, pid);
+    if (Randomizer_IsEnabled()) {
+        u16 maxHp = (u16)GetMonData(pokemon, MON_DATA_MAX_HP, NULL);
+        if (hp > maxHp) {
+            hp = maxHp;
+        }
+    }
     SetMonData(pokemon, MON_DATA_OT_ID, &otId);
     SetMonData(pokemon, MON_DATA_STATUS, &status);
     SetMonData(pokemon, MON_DATA_HP, &hp);
@@ -1411,6 +1422,7 @@ static void EncounterGenState_Init(FieldSystem *fieldSystem, Pokemon *pokemon, c
     }
     encounterGen->pokedex = Save_Pokedex_Get(fieldSystem->saveData);
     encounterGen->playerId = PlayerProfile_GetTrainerID(Save_PlayerData_GetProfile(fieldSystem->saveData));
+    encounterGen->randomizerSeed = Randomizer_GetSeed(fieldSystem->saveData);
     encounterGen->mapId = fieldSystem->location->mapId;
 }
 

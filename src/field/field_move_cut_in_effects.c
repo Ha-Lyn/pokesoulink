@@ -25,6 +25,7 @@
 #include "overlay_02.h"
 #include "party.h"
 #include "pokemon.h"
+#include "randomizer.h"
 #include "roamer.h"
 #include "save_vars_flags.h"
 #include "script_manager.h"
@@ -157,7 +158,7 @@ extern CutInFlyerStep *const gCutInFlyerModeSteps[3];
 extern FlyLandingStep const gFlyLandingTaskSteps[6];
 
 static void Task_FlyLanding(SysTask *task, void *data);
-static Roamer *Roamers_GetActiveRoamerBySpecies(RoamerSaveData *roamerSave, u32 species);
+static Roamer *Roamers_GetActiveRoamerBySpecies(SaveData *saveData, RoamerSaveData *roamerSave, u32 species, u32 pid);
 static void Roamers_RelocateFromMap(RoamerSaveData *roamerSave, u32 mapId);
 BOOL CutInScrollSprite_Init(FieldEffect *effect, CutInScrollSprite *work);
 void CutInScrollSprite_Destroy(FieldEffect *effect, CutInScrollSprite *work);
@@ -1031,9 +1032,10 @@ void Roamers_UpdateAfterBattle(FieldSystem *fieldSystem, BattleSetup *setup) {
     Pokemon *mon = Party_GetMonByIndex(setup->party[BATTLER_ENEMY], 0);
     RoamerSaveData *roamerSave = Save_Roamers_Get(fieldSystem->saveData);
     u32 species = GetMonData(mon, MON_DATA_SPECIES, NULL);
-    Roamer *roamer = Roamers_GetActiveRoamerBySpecies(roamerSave, species);
+    u32 pid = GetMonData(mon, MON_DATA_PERSONALITY, NULL);
+    Roamer *roamer = Roamers_GetActiveRoamerBySpecies(fieldSystem->saveData, roamerSave, species, pid);
     if (roamer != NULL) {
-        u32 roamerIdx = SpeciesToRoamerIdx(species);
+        u32 roamerIdx = SpeciesToRoamerIdx((u16)GetRoamerData(roamer, ROAMER_DATA_SPECIES));
         u16 hp = (u16)GetMonData(mon, MON_DATA_HP, NULL);
         u8 status = (u8)GetMonData(mon, MON_DATA_STATUS, NULL);
         u32 winFlag = setup->winFlag;
@@ -1062,13 +1064,24 @@ static void Roamers_RelocateFromMap(RoamerSaveData *roamerSave, u32 mapId) {
     }
 }
 
-static Roamer *Roamers_GetActiveRoamerBySpecies(RoamerSaveData *roamerSave, u32 species) {
+static Roamer *Roamers_GetActiveRoamerBySpecies(SaveData *saveData, RoamerSaveData *roamerSave, u32 species, u32 pid) {
     u8 i;
+    BOOL randomized = Randomizer_IsEnabled();
+    u32 randSeed = randomized ? Randomizer_GetSeed(saveData) : 0u;
+
     for (i = 0; i < ROAMER_MAX; i++) {
         if (GetRoamerIsActiveByIndex(roamerSave, i)) {
             Roamer *roamer = Roamers_GetRoamMonStats(roamerSave, i);
-            if (species == GetRoamerData(roamer, ROAMER_DATA_SPECIES)) {
-                return roamer;
+            u32 origSpecies = GetRoamerData(roamer, ROAMER_DATA_SPECIES);
+            if (!randomized) {
+                if (species == origSpecies) {
+                    return roamer;
+                }
+            } else if (pid == GetRoamerData(roamer, ROAMER_DATA_PERSONALITY)) {
+                u16 mappedSpecies = Randomizer_MapSpecies(randSeed, RAND_CTX_ROAMER, origSpecies, 0, (u16)origSpecies);
+                if (species == mappedSpecies) {
+                    return roamer;
+                }
             }
         }
     }
