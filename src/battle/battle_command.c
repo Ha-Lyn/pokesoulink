@@ -37,6 +37,7 @@
 #include "pokemon.h"
 #include "pokemon_icon_idx.h"
 #include "pokemon_mood.h"
+#include "randomizer.h"
 #include "render_window.h"
 #include "screen_fade.h"
 #include "sound.h"
@@ -7198,11 +7199,11 @@ static u32 BattleSystem_CalculateBallShakes(BattleSystem *bsys, BattleContext *c
         return BALL_SHAKE_MAX;
     }
     if (ctx->itemTemp == ITEM_SAFARI_BALL) {
-        s32 normalCatchRate = GetMonBaseStat(ctx->battleMons[ctx->battlerIdTarget].species, BASE_CATCH_RATE);
+        s32 normalCatchRate = Randomizer_AdjustCatchRate(GetMonBaseStat(ctx->battleMons[ctx->battlerIdTarget].species, BASE_CATCH_RATE));
         // Adjust the catch rate in the safari zone by the pokemon's caution level.
         catchRate = (sSafariCatchRateStages[ctx->safariCatchRateStage][0] * normalCatchRate) / sSafariCatchRateStages[ctx->safariCatchRateStage][1];
     } else {
-        catchRate = GetMonBaseStat(ctx->battleMons[ctx->battlerIdTarget].species, BASE_CATCH_RATE);
+        catchRate = Randomizer_AdjustCatchRate(GetMonBaseStat(ctx->battleMons[ctx->battlerIdTarget].species, BASE_CATCH_RATE));
     }
 
     ballMultiplier = 10; // All ball multipliers are /10, so this is x1.
