@@ -11,6 +11,7 @@
 #include "player_data.h"
 #include "pokemon.h"
 #include "pokemon_storage_system.h"
+#include "randomizer.h"
 #include "save_arrays.h"
 #include "soullink_transport.h"
 
@@ -27,6 +28,7 @@ typedef char sl_assert_pair_size[(sizeof(SoulLinkPair) == 20) ? 1 : -1];
 typedef char sl_assert_link_sync_hdr_size[(sizeof(SoulLinkPayloadLinkSyncHeader) == 16) ? 1 : -1];
 typedef char sl_assert_enc_sync_size[(sizeof(SoulLinkPayloadEncounterSync) == 40) ? 1 : -1];
 typedef char sl_assert_party_sync_size[(sizeof(SoulLinkPayloadPartySync) == 24) ? 1 : -1];
+typedef char sl_assert_rand_sync_size[(sizeof(SoulLinkPayloadRandomizerSync) == 12) ? 1 : -1];
 typedef char sl_assert_save_data_limit[(sizeof(SoulLinkSaveData) <= 0x2F00) ? 1 : -1];
 
 #define SOULLINK_SCAN_INTERVAL_FRAMES      20u
@@ -112,6 +114,10 @@ typedef struct SoulLinkRuntimeState {
     u16               desiredPartyLinkIds[PARTY_SIZE];
     u32               desiredPartySyncRev;
     u32               desiredPartyOriginTid;
+    u16 localRandomizerFlags;
+    u32 localRandomizerSeed;
+    BOOL localRandomizerConfigured;
+    BOOL randomizerSyncPending;
     u8                txScratch[SOULLINK_MAX_PAYLOAD];
     u8                rxScratch[SOULLINK_MAX_PAYLOAD];
 } SoulLinkRuntimeState;
@@ -704,7 +710,7 @@ static BOOL SoulLink_SendHandshake(SaveData *saveData) {
     // The relay may forward this before we know who joined. Only explicit
     // ACKs after synchronization can retire the recipient's events.
     hs.partnerLastRecvSeq = 0u;
-    hs.capFlags = (u16)(SL_CAP_LINK_SYNC | SL_CAP_ENCOUNTER_SYNC | SL_CAP_PARTY_SYNC);
+    hs.capFlags = (u16)(SL_CAP_LINK_SYNC | SL_CAP_ENCOUNTER_SYNC | SL_CAP_PARTY_SYNC | SL_CAP_RANDOMIZER_SYNC);
 
     if (saveData != NULL) {
         profile = Save_PlayerData_GetProfile(saveData);
@@ -783,6 +789,7 @@ static void SoulLink_BeginFullSync(SaveData *saveData) {
         sSoulLinkState.linkSyncNeeded = TRUE;
     }
     sSoulLinkState.encounterSyncPending = TRUE;
+    sSoulLinkState.randomizerSyncPending = TRUE;
     if ((sSoulLinkState.localRuleFlags & SL_RULE_LINKED_PARTY) != 0u
         || (sSoulLinkState.save.effectiveRuleFlags & SL_RULE_LINKED_PARTY) != 0u) {
         sSoulLinkState.partySyncPending = TRUE;
@@ -1000,6 +1007,27 @@ static u16 SoulLink_RuleFlagsFromBridge(u32 bridgeFlags) {
         rules |= SL_RULE_LINKED_PARTY;
     }
     return rules;
+}
+
+static u16 SoulLink_RandomizerFlagsFromBridge(u32 bridgeFlags) {
+    u16 flags = 0u;
+
+    if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_SIMILAR_STRENGTH) != 0u) {
+        flags |= RAND_FLAG_SIMILAR_STRENGTH;
+    }
+    if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_BAN_LEGENDARIES) != 0u) {
+        flags |= RAND_FLAG_BAN_LEGENDARIES;
+    }
+    if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_MIN_CATCH_RATE) != 0u) {
+        flags |= RAND_FLAG_MIN_CATCH_RATE;
+    }
+    if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_BAN_EARLY_HAZARDS) != 0u) {
+        flags |= RAND_FLAG_BAN_EARLY_HAZARDS;
+    }
+    if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_SYNC_SEED) != 0u) {
+        flags |= RAND_FLAG_SYNC_SEED;
+    }
+    return flags;
 }
 
 static BOOL SoulLink_IsLinkLeader(void) {
@@ -2384,7 +2412,115 @@ static void SoulLink_HandleHandshake(const u8 *payload, u16 payloadLen) {
         sSoulLinkState.save.roomCode[SOULLINK_ROOM_CODE_LEN - 1u] = '\0';
     }
 
+    if (SoulLink_IsLinkLeader()) {
+        sSoulLinkState.randomizerSyncPending = TRUE;
+    }
+
     SoulLink_MarkDirty();
+}
+
+static BOOL SoulLink_SendRandomizerSync(void) {
+    SoulLinkPayloadRandomizerSync pkt;
+    u32 effectiveSeed;
+    BOOL sent;
+
+    if (!sSoulLinkState.partnerOnline) {
+        sSoulLinkState.randomizerSyncPending = FALSE;
+        return FALSE;
+    }
+    if (!SoulLink_IsLinkLeader()) {
+        sSoulLinkState.randomizerSyncPending = FALSE;
+        return FALSE;
+    }
+
+    effectiveSeed = sSoulLinkState.save.randomizerSeed;
+    if (effectiveSeed == 0u) {
+        effectiveSeed = sSoulLinkState.save.localTrainerId;
+        if (effectiveSeed != 0u && (sSoulLinkState.save.randomizerFlags & RAND_FLAG_SYNC_SEED) != 0u) {
+            sSoulLinkState.save.randomizerSeed = effectiveSeed;
+            SoulLink_MarkDirty();
+        }
+    }
+
+    MI_CpuClear8(&pkt, sizeof(pkt));
+    pkt.randomizerSeed = effectiveSeed;
+    pkt.randomizerFlags = (u16)(sSoulLinkState.save.randomizerFlags & RAND_FLAGS_MASK);
+    pkt.originTrainerId = sSoulLinkState.save.localTrainerId;
+
+    sent = SoulLinkTransport_SendPacket(
+        SL_PKT_RANDOMIZER_SYNC,
+        0u,
+        SoulLink_AllocTxSeq(),
+        &pkt,
+        sizeof(SoulLinkPayloadRandomizerSync));
+    sSoulLinkState.randomizerSyncPending = !sent;
+    return sent;
+}
+
+static void SoulLink_HandleRandomizerSync(const u8 *payload, u16 payloadLen) {
+    SoulLinkPayloadRandomizerSync pkt;
+    u16 newFlags;
+    BOOL changed = FALSE;
+
+    if (payloadLen < sizeof(SoulLinkPayloadRandomizerSync)) {
+        return;
+    }
+
+    MI_CpuCopy8(payload, &pkt, sizeof(pkt));
+    newFlags = (u16)(pkt.randomizerFlags & RAND_FLAGS_MASK);
+
+    // originTrainerId == 0 indicates local configuration injected by the bridge.
+    if (pkt.originTrainerId == 0u) {
+        sSoulLinkState.localRandomizerConfigured = TRUE;
+        sSoulLinkState.localRandomizerFlags = newFlags;
+        sSoulLinkState.localRandomizerSeed = pkt.randomizerSeed;
+
+        if (!sSoulLinkState.partnerOnline || SoulLink_IsLinkLeader()) {
+            if (sSoulLinkState.save.randomizerFlags != newFlags) {
+                sSoulLinkState.save.randomizerFlags = newFlags;
+                changed = TRUE;
+            }
+            if (sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
+                sSoulLinkState.save.randomizerSeed = pkt.randomizerSeed;
+                changed = TRUE;
+            }
+            if (changed) {
+                SoulLink_MarkDirty();
+                if (sSoulLinkState.partnerOnline) {
+                    sSoulLinkState.randomizerSyncPending = TRUE;
+                }
+            }
+        } else if ((sSoulLinkState.save.randomizerFlags & RAND_FLAG_SYNC_SEED) == 0u
+            && sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
+            sSoulLinkState.save.randomizerSeed = pkt.randomizerSeed;
+            SoulLink_MarkDirty();
+        }
+        return;
+    }
+
+    if (SoulLink_IsLinkLeader()) {
+        return;
+    }
+
+    if (sSoulLinkState.save.randomizerFlags != newFlags) {
+        sSoulLinkState.save.randomizerFlags = newFlags;
+        changed = TRUE;
+    }
+    if ((newFlags & RAND_FLAG_SYNC_SEED) != 0u) {
+        if (pkt.randomizerSeed != 0u
+            && sSoulLinkState.save.randomizerSeed != pkt.randomizerSeed) {
+            sSoulLinkState.save.randomizerSeed = pkt.randomizerSeed;
+            changed = TRUE;
+        }
+    } else if (sSoulLinkState.localRandomizerConfigured
+        && sSoulLinkState.save.randomizerSeed != sSoulLinkState.localRandomizerSeed) {
+        sSoulLinkState.save.randomizerSeed = sSoulLinkState.localRandomizerSeed;
+        changed = TRUE;
+    }
+
+    if (changed) {
+        SoulLink_MarkDirty();
+    }
 }
 
 static void SoulLink_ProcessIncoming(SaveData *saveData) {
@@ -2509,6 +2645,10 @@ static void SoulLink_ProcessIncoming(SaveData *saveData) {
 
         case SL_PKT_PARTY_SYNC:
             SoulLink_HandlePartySync(sSoulLinkState.rxScratch, hdr.payloadLen);
+            break;
+
+        case SL_PKT_RANDOMIZER_SYNC:
+            SoulLink_HandleRandomizerSync(sSoulLinkState.rxScratch, hdr.payloadLen);
             break;
 
         default:
@@ -3440,6 +3580,8 @@ void SoulLinkSave_Init(SoulLinkSaveData *data) {
     data->version = SOULLINK_SAVE_VERSION;
     data->localNextEventSeq = 1u;
     data->nextLinkId = 1u;
+    data->randomizerSeed = 0u;
+    data->randomizerFlags = RAND_FLAGS_DEFAULT;
 }
 
 void SoulLink_Init(SaveData *saveData) {
@@ -3509,6 +3651,10 @@ void SoulLink_Init(SaveData *saveData) {
     MI_CpuClear8(sSoulLinkState.desiredPartyLinkIds, sizeof(sSoulLinkState.desiredPartyLinkIds));
     sSoulLinkState.desiredPartySyncRev = 0u;
     sSoulLinkState.desiredPartyOriginTid = 0u;
+    sSoulLinkState.localRandomizerFlags = RAND_FLAGS_DEFAULT;
+    sSoulLinkState.localRandomizerSeed = 0u;
+    sSoulLinkState.localRandomizerConfigured = FALSE;
+    sSoulLinkState.randomizerSyncPending = FALSE;
     sSoulLinkState.initialized = TRUE;
 
     if (!alreadyLoaded) {
@@ -3593,6 +3739,10 @@ void SoulLink_OnNewGame(void) {
     MI_CpuClear8(sSoulLinkState.desiredPartyLinkIds, sizeof(sSoulLinkState.desiredPartyLinkIds));
     sSoulLinkState.desiredPartySyncRev = 0u;
     sSoulLinkState.desiredPartyOriginTid = 0u;
+    sSoulLinkState.localRandomizerFlags = RAND_FLAGS_DEFAULT;
+    sSoulLinkState.localRandomizerSeed = 0u;
+    sSoulLinkState.localRandomizerConfigured = FALSE;
+    sSoulLinkState.randomizerSyncPending = FALSE;
     if (sSoulLinkState.initialized) {
         SoulLinkTransport_BumpSessionGen();
         sSoulLinkState.ramStateDirty = TRUE;
@@ -3606,12 +3756,23 @@ static void SoulLink_CopyValidatedSave(const SoulLinkSaveData *loadedBuf) {
         MI_CpuCopy8(loadedBuf, &sSoulLinkState.save, SOULLINK_SAVE_V1_SIZE);
         sSoulLinkState.save.version = SOULLINK_SAVE_VERSION;
         sSoulLinkState.save.nextLinkId = 1u;
+        sSoulLinkState.save.randomizerSeed = 0u;
+        sSoulLinkState.save.randomizerFlags = RAND_FLAGS_DEFAULT;
     } else if (loadedBuf->version == SOULLINK_SAVE_VERSION_V2) {
         MI_CpuClear8(&sSoulLinkState.save, sizeof(SoulLinkSaveData));
         MI_CpuCopy8(loadedBuf, &sSoulLinkState.save, SOULLINK_SAVE_V2_SIZE);
         sSoulLinkState.save.version = SOULLINK_SAVE_VERSION;
+        sSoulLinkState.save.randomizerSeed = 0u;
+        sSoulLinkState.save.randomizerFlags = RAND_FLAGS_DEFAULT;
+    } else if (loadedBuf->version == SOULLINK_SAVE_VERSION_V3) {
+        MI_CpuClear8(&sSoulLinkState.save, sizeof(SoulLinkSaveData));
+        MI_CpuCopy8(loadedBuf, &sSoulLinkState.save, SOULLINK_SAVE_V3_SIZE);
+        sSoulLinkState.save.version = SOULLINK_SAVE_VERSION;
+        sSoulLinkState.save.randomizerSeed = 0u;
+        sSoulLinkState.save.randomizerFlags = RAND_FLAGS_DEFAULT;
     } else {
         MI_CpuCopy8(loadedBuf, &sSoulLinkState.save, sizeof(SoulLinkSaveData));
+        sSoulLinkState.save.randomizerFlags &= RAND_FLAGS_MASK;
     }
     sSoulLinkState.save.roomCode[SOULLINK_ROOM_CODE_LEN - 1u] = '\0';
     if (sSoulLinkState.save.localNextEventSeq == 0u) {
@@ -3659,6 +3820,7 @@ static BOOL SoulLink_ReadFlashSave(SaveData *saveData, u32 curTid, int *readStat
         const SoulLinkSaveData *loadedBuf = (const SoulLinkSaveData *)sSoulLinkFlashBuf;
         if (loadedBuf->magic == SOULLINK_SAVE_MAGIC
             && (loadedBuf->version == SOULLINK_SAVE_VERSION
+                || loadedBuf->version == SOULLINK_SAVE_VERSION_V3
                 || loadedBuf->version == SOULLINK_SAVE_VERSION_V2
                 || loadedBuf->version == SOULLINK_SAVE_VERSION_V1)
             && (loadedBuf->localTrainerId == 0u || curTid == 0u || loadedBuf->localTrainerId == curTid)) {
@@ -4000,6 +4162,25 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
         SoulLink_SendHandshake(saveData);
     }
 
+    if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_CONFIG_PRESENT) != 0u) {
+        u16 newRandFlags = SoulLink_RandomizerFlagsFromBridge(bridgeFlags);
+        BOOL randFlagsChanged = (!sSoulLinkState.localRandomizerConfigured
+            || newRandFlags != sSoulLinkState.localRandomizerFlags);
+
+        sSoulLinkState.localRandomizerConfigured = TRUE;
+        sSoulLinkState.localRandomizerFlags = newRandFlags;
+
+        if (randFlagsChanged) {
+            if (!sSoulLinkState.partnerOnline || SoulLink_IsLinkLeader()) {
+                sSoulLinkState.save.randomizerFlags = newRandFlags;
+                SoulLink_MarkDirty();
+                if (sSoulLinkState.partnerOnline) {
+                    sSoulLinkState.randomizerSyncPending = TRUE;
+                }
+            }
+        }
+    }
+
     SoulLink_ProcessIncoming(saveData);
 
     if (sSoulLinkState.partnerOnline
@@ -4031,6 +4212,9 @@ void SoulLink_FrameUpdate(SaveData *saveData) {
     }
 
     if (sSoulLinkState.partnerOnline && !sSoulLinkState.handshakePending && !sSoulLinkState.snapshotInProgress) {
+        if (sSoulLinkState.randomizerSyncPending) {
+            SoulLink_SendRandomizerSync();
+        }
         if (sSoulLinkState.encounterSyncPending) {
             SoulLink_SendEncounterSync();
         }
@@ -4446,4 +4630,18 @@ BOOL SoulLink_IsRelayConnected(void) {
 
 BOOL SoulLink_IsPartnerOnline(void) {
     return sSoulLinkState.partnerOnline != 0u;
+}
+
+u32 SoulLink_GetRandomizerSeed(void) {
+    if (!sSoulLinkState.initialized) {
+        return 0u;
+    }
+    return sSoulLinkState.save.randomizerSeed;
+}
+
+u16 SoulLink_GetRandomizerFlags(void) {
+    if (!sSoulLinkState.initialized) {
+        return RAND_FLAGS_DEFAULT;
+    }
+    return (u16)(sSoulLinkState.save.randomizerFlags & RAND_FLAGS_MASK);
 }

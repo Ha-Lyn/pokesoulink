@@ -333,6 +333,77 @@ linked_party = true
             with self.assertRaises(ConfigError):
                 load_config(unknown_rule)
 
+    def test_randomizer_section_and_cli_overrides(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "soullink.toml"
+            cfg_path.write_text(
+                """
+[randomizer]
+seed = "johto-2026"
+sync_seed = false
+similar_strength = true
+min_catch_rate = false
+ban_legendaries = true
+ban_early_hazards = true
+""",
+                encoding="utf-8",
+            )
+            loaded = load_config(cfg_path)
+            self.assertTrue(loaded.randomizer.configured)
+            self.assertNotEqual(loaded.randomizer.seed, 0)
+            self.assertFalse(loaded.randomizer.sync_seed)
+            self.assertTrue(loaded.randomizer.similar_strength)
+            self.assertFalse(loaded.randomizer.min_catch_rate)
+            self.assertTrue(loaded.randomizer.ban_legendaries)
+            self.assertTrue(loaded.randomizer.ban_early_hazards)
+
+            # Same string seed must always hash deterministically to the same u32
+            loaded_again = load_config(cfg_path)
+            self.assertEqual(loaded.randomizer.seed, loaded_again.randomizer.seed)
+
+            # CLI overrides TOML values
+            args = parse_bridge_args(
+                [
+                    "--config",
+                    str(cfg_path),
+                    "--randomizer-seed",
+                    "0x1234ABCD",
+                    "--randomizer-sync-seed",
+                    "--no-randomizer-ban-legendaries",
+                ]
+            )
+            self.assertTrue(args.randomizer_configured)
+            self.assertEqual(args.randomizer_seed, 0x1234ABCD)
+            self.assertTrue(args.randomizer_sync_seed)
+            self.assertFalse(args.randomizer_ban_legendaries)
+            self.assertTrue(args.randomizer_ban_early_hazards)
+
+            # Without [randomizer] or CLI flags, randomizer_configured stays False with defaults
+            plain_args = parse_bridge_args(["--no-config"])
+            self.assertFalse(plain_args.randomizer_configured)
+            self.assertEqual(plain_args.randomizer_seed, 0)
+            self.assertTrue(plain_args.randomizer_similar_strength)
+            self.assertTrue(plain_args.randomizer_min_catch_rate)
+            self.assertTrue(plain_args.randomizer_sync_seed)
+            self.assertFalse(plain_args.randomizer_ban_legendaries)
+            self.assertFalse(plain_args.randomizer_ban_early_hazards)
+
+            # Zero-padded decimal strings parse as base-10 integers matching decimal/hex equivalents
+            dec_args = parse_bridge_args(["--no-config", "--randomizer-seed", "0123"])
+            hex_args = parse_bridge_args(["--no-config", "--randomizer-seed", "0x7b"])
+            self.assertEqual(dec_args.randomizer_seed, 123)
+            self.assertEqual(hex_args.randomizer_seed, 123)
+
+            bad_rand = Path(tmp) / "bad_rand.toml"
+            bad_rand.write_text("[randomizer]\nseed = -1\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(bad_rand)
+
+            unknown_rand = Path(tmp) / "unknown_rand.toml"
+            unknown_rand.write_text("[randomizer]\nfoo = true\n", encoding="utf-8")
+            with self.assertRaises(ConfigError):
+                load_config(unknown_rand)
+
 
 if __name__ == "__main__":
     unittest.main()

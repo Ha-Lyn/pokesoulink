@@ -22,9 +22,11 @@
 #define SOULLINK_SAVE_MAGIC          0x534C5356u // "SLSV"
 #define SOULLINK_SAVE_VERSION_V1     1u
 #define SOULLINK_SAVE_VERSION_V2     2u
-#define SOULLINK_SAVE_VERSION        3u
+#define SOULLINK_SAVE_VERSION_V3     3u
+#define SOULLINK_SAVE_VERSION        4u
 #define SOULLINK_SAVE_V1_SIZE        0x26D0u
 #define SOULLINK_SAVE_V2_SIZE        0x2D18u
+#define SOULLINK_SAVE_V3_SIZE        0x2D64u
 
 #define SOULLINK_ENCOUNTER_MAPSEC_BASE  126u // MAPSEC_NEW_BARK_TOWN
 #define SOULLINK_ENCOUNTER_MAPSEC_COUNT 109u // MAPSEC_NEW_BARK_TOWN..MAPSEC_CLIFF_EDGE_GATE
@@ -36,16 +38,17 @@
 #define SL_SAVE_FLAG_ENCOUNTER_REWIND_PENDING 0x0008u
 
 enum SoulLinkPacketType {
-    SL_PKT_HANDSHAKE      = 1,
-    SL_PKT_FULL_SNAPSHOT  = 2,
-    SL_PKT_PARTY_UPDATE   = 3,
-    SL_PKT_MON_EVENT      = 4,
-    SL_PKT_ACK            = 5,
-    SL_PKT_HEARTBEAT      = 6,
-    SL_PKT_RELAY_STATUS   = 7,
-    SL_PKT_LINK_SYNC      = 8,
+    SL_PKT_HANDSHAKE = 1,
+    SL_PKT_FULL_SNAPSHOT = 2,
+    SL_PKT_PARTY_UPDATE = 3,
+    SL_PKT_MON_EVENT = 4,
+    SL_PKT_ACK = 5,
+    SL_PKT_HEARTBEAT = 6,
+    SL_PKT_RELAY_STATUS = 7,
+    SL_PKT_LINK_SYNC = 8,
     SL_PKT_ENCOUNTER_SYNC = 9,
-    SL_PKT_PARTY_SYNC     = 10
+    SL_PKT_PARTY_SYNC = 10,
+    SL_PKT_RANDOMIZER_SYNC = 11
 };
 
 #define SL_PKT_FLAG_NEEDS_ACK          0x01u
@@ -55,10 +58,20 @@ enum SoulLinkPacketType {
 #define SL_CAP_LINK_SYNC               0x0001u
 #define SL_CAP_ENCOUNTER_SYNC          0x0002u
 #define SL_CAP_PARTY_SYNC              0x0004u
+#define SL_CAP_RANDOMIZER_SYNC         0x0008u
 
 #define SL_RULE_LINKED_ENCOUNTERS      0x0001u
 #define SL_RULE_DELETE_EXTRA           0x0002u
 #define SL_RULE_LINKED_PARTY           0x0004u
+
+#define RAND_FLAG_SIMILAR_STRENGTH  0x0001u
+#define RAND_FLAG_BAN_LEGENDARIES   0x0002u
+#define RAND_FLAG_MIN_CATCH_RATE    0x0004u
+#define RAND_FLAG_BAN_EARLY_HAZARDS 0x0008u
+#define RAND_FLAG_SYNC_SEED         0x0010u
+#define RAND_FLAGS_MASK \
+    (RAND_FLAG_SIMILAR_STRENGTH | RAND_FLAG_BAN_LEGENDARIES | RAND_FLAG_MIN_CATCH_RATE | RAND_FLAG_BAN_EARLY_HAZARDS | RAND_FLAG_SYNC_SEED)
+#define RAND_FLAGS_DEFAULT (RAND_FLAG_SIMILAR_STRENGTH | RAND_FLAG_MIN_CATCH_RATE | RAND_FLAG_SYNC_SEED)
 
 typedef struct SoulLinkPacketHeader {
     /* 0x00 */ u16 magic;
@@ -224,6 +237,13 @@ typedef struct SoulLinkPayloadPartySync {
     /* 0x0C */ u16 activeLinkIds[PARTY_SIZE];
 } SoulLinkPayloadPartySync; // 24 bytes
 
+typedef struct SoulLinkPayloadRandomizerSync {
+    /* 0x00 */ u32 randomizerSeed;
+    /* 0x04 */ u16 randomizerFlags;
+    /* 0x06 */ u16 pad;
+    /* 0x08 */ u32 originTrainerId;
+} SoulLinkPayloadRandomizerSync; // 12 bytes
+
 typedef struct SoulLinkSaveData {
     /* 0x0000 */ u32  magic;
     /* 0x0004 */ u16  version;
@@ -258,7 +278,10 @@ typedef struct SoulLinkSaveData {
     /* 0x2D22 */ u16  reservedV3;
     /* 0x2D24 */ u8   localEncounters[SOULLINK_ENCOUNTER_BYTES];
     /* 0x2D44 */ u8   partnerEncounters[SOULLINK_ENCOUNTER_BYTES];
-} SoulLinkSaveData; // 0x2D64 (11620) bytes <= 0x2F00
+    /* 0x2D64 */ u32 randomizerSeed;
+    /* 0x2D68 */ u16 randomizerFlags;
+    /* 0x2D6A */ u16 reservedV4;
+} SoulLinkSaveData; // 0x2D6C (11628) bytes <= 0x2F00
 
 u32 SoulLinkSave_sizeof(void);
 void SoulLinkSave_Init(SoulLinkSaveData *data);
@@ -283,5 +306,7 @@ void SoulLink_SetPCBoxActive(BOOL active);
 const SoulLinkSaveData *SoulLink_GetSaveData(void);
 BOOL SoulLink_IsRelayConnected(void);
 BOOL SoulLink_IsPartnerOnline(void);
+u32 SoulLink_GetRandomizerSeed(void);
+u16 SoulLink_GetRandomizerFlags(void);
 
 #endif // POKEHEARTGOLD_SOULLINK_H

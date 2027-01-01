@@ -69,3 +69,19 @@ delete_extra_route_catches = false
 # Party linkada: se um Pokémon estiver na party de um jogador, o par linkado
 # correspondente também é mantido na party do outro jogador.
 linked_party = false
+
+[randomizer]
+# Apenas usado em ROMs compiladas com `RANDOMIZER=1` (e persistido no save do SoulLink).
+# Seed do randomizer: inteiro 32-bit, hex ("0x1234ABCD"), texto ("johto-2026") ou
+# 0 / "" para derivar automaticamente do Trainer ID (do líder quando `sync_seed = true`).
+seed = 0
+# Sincronizar a mesma seed do líder para o parceiro (false = seeds independentes).
+sync_seed = true
+# Balanceamento por BST similar (Similar Strength): sorteia espécies com força próxima à original.
+similar_strength = true
+# Piso mínimo de catch rate (45) em batalha para evitar softlock de Poké Balls no início do jogo.
+min_catch_rate = true
+# Banir lendários/míticos em encontros normais (estáticos/roamers lendários viram outros lendários).
+ban_legendaries = false
+# Banir espécies problemáticas no início do jogo (Shedinja, Ditto, Unown, Smeargle, Wobbuffet).
+ban_early_hazards = false

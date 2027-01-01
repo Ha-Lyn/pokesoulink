@@ -167,6 +167,31 @@ make soulsilver COMPARE=0 RANDOMIZER=1
 
 To build again **without** the randomizer, omit `RANDOMIZER=1` (or pass `RANDOMIZER=0`). You do not need to run `make clean` when toggling `RANDOMIZER` — only `src/randomizer.o` is rebuilt and relinked.
 
+##### Configuring the Randomizer (`soullink.toml` / CLI)
+
+When running a `RANDOMIZER=1` ROM with the SoulLink bridge, you can configure the seed and rules in `tools/soullink/soullink.toml` (copied from `tools/soullink/soullink.example.toml`):
+
+```toml
+[randomizer]
+seed = 0                  # 32-bit int, "0x..." hex, text string (hashed), or 0 / "" (auto Trainer ID)
+sync_seed = true          # Share the leader's seed with the partner (false = independent seeds)
+similar_strength = true   # Balance randomized species by similar Base Stat Total (BST)
+min_catch_rate = true     # Apply a minimum catch rate floor (45) in battle
+ban_legendaries = false   # Ban legendaries/mythicals in normal encounters (legendary->legendary on statics/roamers)
+ban_early_hazards = false # Ban Shedinja, Ditto, Unown, Smeargle, and Wobbuffet
+```
+
+| TOML key (`[randomizer]`) | Default | `bridge.py` CLI flag | Description |
+| :--- | :--- | :--- | :--- |
+| `seed` | `0` | `--randomizer-seed <val>` | Deterministic 32-bit seed (`int`, `0x` hex, text string, or `0`/`""` for Trainer ID fallback). |
+| `sync_seed` | `true` | `--[no-]randomizer-sync-seed` | Sync the leader's seed to the partner over SoulLink (`false` keeps independent seeds). |
+| `similar_strength` | `true` | `--[no-]randomizer-similar-strength` | Roll species within a progressive BST window of the original species. |
+| `min_catch_rate` | `true` | `--[no-]randomizer-min-catch-rate` | Enforce a minimum catch rate of `45` in battle (including Safari Zone). |
+| `ban_legendaries` | `false` | `--[no-]randomizer-ban-legendaries` | Exclude legendaries/mythicals from regular pools; map legendary → legendary on statics/roamers. |
+| `ban_early_hazards` | `false` | `--[no-]randomizer-ban-early-hazards` | Exclude Shedinja, Ditto, Unown, Smeargle, and Wobbuffet from non-legendary pools. |
+
+The resolved seed and flags are persisted inside the SoulLink save chunk (`.sav`) and synced automatically when both players connect.
+
 #### Windows
 
 If you get an error in saving configuration settings when specifying the license file, you need to add a system environment variable called LM_LICENSE_FILE and point it to the license.dat file. Alternatively, run mwccarm.exe from an Administrator command prompt, PowerShell, or WSL session.

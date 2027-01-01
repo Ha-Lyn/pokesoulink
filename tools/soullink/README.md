@@ -42,7 +42,7 @@ Ferramentas de PC (100% biblioteca padrão do Python 3, **zero dependências pip
 
 ### 0. Configuração via TOML (Opcional)
 
-Em vez de passar todas as flags pela linha de comando toda vez, você pode copiar o modelo `tools/soullink/soullink.example.toml` para `soullink.toml` (na raiz ou em `tools/soullink/soullink.toml` — já ignorado pelo `.gitignore`) e ajustar as seções `[relay]` e `[bridge]`:
+Em vez de passar todas as flags pela linha de comando toda vez, você pode copiar o modelo `tools/soullink/soullink.example.toml` para `soullink.toml` (na raiz ou em `tools/soullink/soullink.toml` — já ignorado pelo `.gitignore`) e ajustar as seções `[relay]`, `[bridge]`, `[rules]` e `[randomizer]`:
 
 ```bash
 cp tools/soullink/soullink.example.toml tools/soullink/soullink.toml
@@ -53,6 +53,20 @@ python3 tools/soullink/bridge.py
 - **Precedência:** flags da CLI > arquivo TOML > valores padrão.
 - **Descoberta automática:** sem `--config`, os scripts verificam `SOULLINK_CONFIG`, depois `./soullink.toml` e por fim `tools/soullink/soullink.toml`.
 - **Flags dedicadas:** use `--config caminho.toml` para apontar outro arquivo ou `--no-config` para ignorar qualquer `soullink.toml` local.
+
+#### Seção `[randomizer]` (ROMs compiladas com `RANDOMIZER=1`)
+
+```toml
+[randomizer]
+seed = 0                  # Inteiro 32-bit, hex ("0x..."), texto (hash FNV-1a) ou 0 / "" (auto Trainer ID)
+sync_seed = true          # Sincroniza a seed do líder para o parceiro (false = seeds independentes)
+similar_strength = true   # Balanceamento por BST similar (Similar Strength)
+min_catch_rate = true     # Piso mínimo de catch rate (45) em batalha
+ban_legendaries = false   # Bane lendários/míticos em encontros normais (lendário->lendário em estáticos/roamers)
+ban_early_hazards = false # Bane Shedinja, Ditto, Unown, Smeargle e Wobbuffet
+```
+
+Todas as chaves acima também possuem flags correspondentes no `bridge.py`: `--randomizer-seed`, `--[no-]randomizer-sync-seed`, `--[no-]randomizer-similar-strength`, `--[no-]randomizer-min-catch-rate`, `--[no-]randomizer-ban-legendaries` e `--[no-]randomizer-ban-early-hazards`. A seed e as flags efetivas são persistidas no save do SoulLink.
 
 ### 1. Subir o Mini Relay TCP
 

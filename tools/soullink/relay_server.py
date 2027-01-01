@@ -41,6 +41,7 @@ try:
         SL_PKT_MON_EVENT,
         SL_PKT_PARTY_SYNC,
         SL_PKT_PARTY_UPDATE,
+        SL_PKT_RANDOMIZER_SYNC,
         SL_PKT_RELAY_STATUS,
         SoulLinkPacketHeader,
         decode_trainer_name,
@@ -63,6 +64,7 @@ except ImportError:
         SL_PKT_MON_EVENT,
         SL_PKT_PARTY_SYNC,
         SL_PKT_PARTY_UPDATE,
+        SL_PKT_RANDOMIZER_SYNC,
         SL_PKT_RELAY_STATUS,
         SoulLinkPacketHeader,
         decode_trainer_name,
@@ -110,6 +112,7 @@ FORWARDABLE_PACKET_TYPES = frozenset(
         int(SL_PKT_LINK_SYNC),
         int(SL_PKT_ENCOUNTER_SYNC),
         int(SL_PKT_PARTY_SYNC),
+        int(SL_PKT_RANDOMIZER_SYNC),
     }
 )
 
