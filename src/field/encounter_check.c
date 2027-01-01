@@ -1000,7 +1000,7 @@ static BOOL FieldSystem_GenerateBugContestEncounter_Internal(FieldSystem *fieldS
     }
 
     {
-        u16 species = Randomizer_MapSpecies(encounterGen->randomizerSeed, RAND_CTX_BUG_CONTEST, encounterGen->mapId, 0, encSlot->species);
+        u16 species = Randomizer_MapSpecies(encounterGen->randomizerSeed, RAND_CTX_BUG_CONTEST, 0, 0, encSlot->species);
         generateWildNonShinyAndAddToParty(species, encSlot->maxLevel, battler, TRUE, encounterGen, leadMon, battleSetup);
     }
     Heap_Free(encSlot);

@@ -6,14 +6,15 @@
 #include "msgdata/msg/msg_0246.h"
 
 #include "bug_contest.h"
+#include "field_misc_util.h"
 #include "field_system.h"
+#include "field_time_events.h"
 #include "math_util.h"
 #include "message_format.h"
 #include "pokedex.h"
 #include "pokemon_storage_system.h"
+#include "randomizer.h"
 #include "save_arrays.h"
-#include "field_time_events.h"
-#include "field_misc_util.h"
 #include "wild_encounter.h"
 
 const u16 sBugContestOpponentClasses[] = {
@@ -317,21 +318,34 @@ u16 BugContest_JudgePlayerMon(BugContest *bugContest, Pokemon *mon) {
     u16 species;
     BUGMON *bugmon = NULL;
     u16 stat_total;
+    BOOL randomized;
+    u32 randSeed;
 
     if (!bugContest->caught_poke) {
         return score;
     }
     species = GetMonData(mon, MON_DATA_SPECIES, NULL);
+    randomized = Randomizer_IsEnabled();
+    randSeed = randomized ? Randomizer_GetSeed(bugContest->saveData) : 0u;
     for (i = 0; i < BUGMON_COUNT; i++) {
-        if (bugContest->encounters[i].species == species) {
+        u16 tableSpecies = bugContest->encounters[i].species;
+        if (randomized) {
+            tableSpecies = Randomizer_MapSpecies(randSeed, RAND_CTX_BUG_CONTEST, 0, 0, tableSpecies);
+        }
+        if (tableSpecies == species) {
             bugmon = &bugContest->encounters[i];
             score += bugContest->encounters[i].score;
             break;
         }
     }
     if (bugmon == NULL) {
-        GF_ASSERT(FALSE);
-        return 0;
+        if (randomized) {
+            bugmon = &bugContest->encounters[0];
+            score += bugmon->score;
+        } else {
+            GF_ASSERT(FALSE);
+            return 0;
+        }
     }
 
     score += GetMonData(mon, MON_DATA_LEVEL, NULL) * 100 / bugmon->lvlmax;
