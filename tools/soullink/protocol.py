@@ -36,6 +36,7 @@ class PacketType(IntEnum):
     LINK_SYNC = 8
     ENCOUNTER_SYNC = 9
     PARTY_SYNC = 10
+    RANDOMIZER_SYNC = 11
 
 
 # Aliases matching C enum names
@@ -49,6 +50,7 @@ SL_PKT_RELAY_STATUS = PacketType.RELAY_STATUS
 SL_PKT_LINK_SYNC = PacketType.LINK_SYNC
 SL_PKT_ENCOUNTER_SYNC = PacketType.ENCOUNTER_SYNC
 SL_PKT_PARTY_SYNC = PacketType.PARTY_SYNC
+SL_PKT_RANDOMIZER_SYNC = PacketType.RANDOMIZER_SYNC
 
 # ---------------------------------------------------------------------------
 # Pokemon Record Constants
@@ -147,6 +149,24 @@ SL_RULE_LINKED_ENCOUNTERS = 0x01
 SL_RULE_DELETE_EXTRA = 0x02
 SL_RULE_LINKED_PARTY = 0x04
 
+SL_RAND_FLAG_SIMILAR_STRENGTH = 0x0001
+SL_RAND_FLAG_BAN_LEGENDARIES = 0x0002
+SL_RAND_FLAG_MIN_CATCH_RATE = 0x0004
+SL_RAND_FLAG_BAN_EARLY_HAZARDS = 0x0008
+SL_RAND_FLAG_SYNC_SEED = 0x0010
+SL_RAND_FLAGS_MASK = (
+    SL_RAND_FLAG_SIMILAR_STRENGTH
+    | SL_RAND_FLAG_BAN_LEGENDARIES
+    | SL_RAND_FLAG_MIN_CATCH_RATE
+    | SL_RAND_FLAG_BAN_EARLY_HAZARDS
+    | SL_RAND_FLAG_SYNC_SEED
+)
+SL_RAND_FLAGS_DEFAULT = (
+    SL_RAND_FLAG_SIMILAR_STRENGTH
+    | SL_RAND_FLAG_MIN_CATCH_RATE
+    | SL_RAND_FLAG_SYNC_SEED
+)
+
 # ---------------------------------------------------------------------------
 # Payload Formats & Sizes
 # ---------------------------------------------------------------------------
@@ -188,6 +208,9 @@ SL_ENCOUNTER_SYNC_SIZE = struct.calcsize(SL_ENCOUNTER_SYNC_FMT)  # 40 bytes
 
 SL_PARTY_SYNC_FMT = "<IIB3x6H"
 SL_PARTY_SYNC_SIZE = struct.calcsize(SL_PARTY_SYNC_FMT)  # 24 bytes
+
+SL_RANDOMIZER_SYNC_FMT = "<IH2xI"
+SL_RANDOMIZER_SYNC_SIZE = struct.calcsize(SL_RANDOMIZER_SYNC_FMT)  # 12 bytes
 
 # ---------------------------------------------------------------------------
 # RAM Mailbox Constants & Field Offsets (Total: 0x2060 = 8288 bytes)
@@ -238,6 +261,12 @@ SL_BRIDGE_FLAG_PARTNER_ONLINE = 0x02
 SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS = 0x0100
 SL_BRIDGE_FLAG_RULE_DELETE_EXTRA = 0x0200
 SL_BRIDGE_FLAG_RULE_LINKED_PARTY = 0x0400
+SL_BRIDGE_FLAG_RAND_CONFIG_PRESENT = 0x00010000
+SL_BRIDGE_FLAG_RAND_SIMILAR_STRENGTH = 0x00020000
+SL_BRIDGE_FLAG_RAND_BAN_LEGENDARIES = 0x00040000
+SL_BRIDGE_FLAG_RAND_MIN_CATCH_RATE = 0x00080000
+SL_BRIDGE_FLAG_RAND_BAN_EARLY_HAZARDS = 0x00100000
+SL_BRIDGE_FLAG_RAND_SYNC_SEED = 0x00200000
 
 SL_ROM_FLAG_SAVE_LOADED = 0x01
 SL_ROM_FLAG_TRACKING_ACTIVE = 0x02
@@ -258,6 +287,7 @@ assert SL_PAIR_SIZE == 20
 assert SL_LINK_SYNC_HDR_SIZE == 16
 assert SL_ENCOUNTER_SYNC_SIZE == 40
 assert SL_PARTY_SYNC_SIZE == 24
+assert SL_RANDOMIZER_SYNC_SIZE == 12
 assert SL_MAILBOX_HEADER_SIZE == 0x0060
 assert SL_MAILBOX_TX_OFFSET + SL_MAILBOX_RING_SIZE == SL_MAILBOX_RX_OFFSET
 assert SL_MAILBOX_RX_OFFSET + SL_MAILBOX_RING_SIZE == SL_MAILBOX_TOTAL_SIZE
@@ -983,6 +1013,34 @@ class PartySyncPayload:
 
 
 @dataclass
+class RandomizerSyncPayload:
+    randomizer_seed: int = 0
+    randomizer_flags: int = SL_RAND_FLAGS_DEFAULT
+    origin_trainer_id: int = 0
+
+    def pack(self) -> bytes:
+        return struct.pack(
+            SL_RANDOMIZER_SYNC_FMT,
+            self.randomizer_seed & 0xFFFFFFFF,
+            self.randomizer_flags & 0xFFFF,
+            self.origin_trainer_id & 0xFFFFFFFF,
+        )
+
+    @classmethod
+    def unpack(cls, data: bytes | memoryview) -> RandomizerSyncPayload:
+        if len(data) != SL_RANDOMIZER_SYNC_SIZE:
+            raise ProtocolError(
+                f"RandomizerSyncPayload must be {SL_RANDOMIZER_SYNC_SIZE} bytes, got {len(data)}"
+            )
+        vals = struct.unpack(SL_RANDOMIZER_SYNC_FMT, data)
+        return cls(
+            randomizer_seed=vals[0],
+            randomizer_flags=vals[1],
+            origin_trainer_id=vals[2],
+        )
+
+
+@dataclass
 class MailboxHeader:
     magic0: int = SL_MAILBOX_MAGIC0
     magic1: int = SL_MAILBOX_MAGIC1
@@ -1097,6 +1155,7 @@ PayloadType = (
     | LinkSyncPayload
     | EncounterSyncPayload
     | PartySyncPayload
+    | RandomizerSyncPayload
 )
 
 _PAYLOAD_DECODERS: dict[int, type] = {
@@ -1110,6 +1169,7 @@ _PAYLOAD_DECODERS: dict[int, type] = {
     SL_PKT_LINK_SYNC: LinkSyncPayload,
     SL_PKT_ENCOUNTER_SYNC: EncounterSyncPayload,
     SL_PKT_PARTY_SYNC: PartySyncPayload,
+    SL_PKT_RANDOMIZER_SYNC: RandomizerSyncPayload,
 }
 
 _PAYLOAD_TO_PKT_TYPE: dict[type, PacketType] = {
@@ -1262,5 +1322,11 @@ def format_packet_summary(
         return (
             f"{base} partyRev={payload.party_sync_revision} "
             f"origin=0x{payload.origin_trainer_id:08X} linkIds=[{','.join(ids)}]"
+        )
+    if isinstance(payload, RandomizerSyncPayload):
+        return (
+            f"{base} seed=0x{payload.randomizer_seed:08X} "
+            f"flags=0x{payload.randomizer_flags:04X} "
+            f"origin=0x{payload.origin_trainer_id:08X}"
         )
     return f"{base} payload={payload!r}"

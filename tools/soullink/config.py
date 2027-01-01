@@ -106,10 +106,22 @@ class RulesConfig:
 
 
 @dataclass
+class RandomizerConfig:
+    seed: int = 0
+    similar_strength: bool = True
+    ban_legendaries: bool = False
+    min_catch_rate: bool = True
+    ban_early_hazards: bool = False
+    sync_seed: bool = True
+    configured: bool = False
+
+
+@dataclass
 class SoulLinkConfig:
     relay: RelayConfig = field(default_factory=RelayConfig)
     bridge: BridgeConfig = field(default_factory=BridgeConfig)
     rules: RulesConfig = field(default_factory=RulesConfig)
+    randomizer: RandomizerConfig = field(default_factory=RandomizerConfig)
     source_path: Optional[Path] = None
 
 
@@ -469,6 +481,71 @@ def _parse_rules_section(raw: Mapping[str, Any]) -> RulesConfig:
     return cfg
 
 
+def parse_randomizer_seed(value: Any, key: str = "randomizer.seed") -> int:
+    """Parse a 32-bit randomizer seed from an int or string.
+
+    Accepts:
+      - `0` or empty string `""` -> `0` (auto / Trainer ID fallback)
+      - positive integer in `[0, 0xFFFFFFFF]`
+      - numeric string (decimal or `0x...` hex) in `[0, 0xFFFFFFFF]`
+      - arbitrary non-empty text string -> deterministic 32-bit FNV-1a hash
+        (mapped to `1` if the hash ever evaluates to `0`).
+    """
+    if isinstance(value, bool):
+        raise ConfigError(f"'{key}' must be an integer or string, got bool")
+    if isinstance(value, int):
+        if value < 0 or value > 0xFFFFFFFF:
+            raise ConfigError(f"'{key}' must be between 0 and {0xFFFFFFFF}, got {value}")
+        return value
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return 0
+        try:
+            parsed = int(text, 0)
+        except ValueError:
+            h = 0x811C9DC5
+            for b in text.encode("utf-8"):
+                h ^= b
+                h = (h * 0x01000193) & 0xFFFFFFFF
+            return h if h != 0 else 1
+        if parsed < 0 or parsed > 0xFFFFFFFF:
+            raise ConfigError(f"'{key}' must be between 0 and {0xFFFFFFFF}, got {parsed}")
+        return parsed
+    raise ConfigError(f"'{key}' must be an integer or string, got {type(value).__name__}")
+
+
+def _parse_randomizer_section(raw: Mapping[str, Any]) -> RandomizerConfig:
+    _check_allowed_keys(
+        raw,
+        frozenset(
+            {
+                "seed",
+                "similar_strength",
+                "ban_legendaries",
+                "min_catch_rate",
+                "ban_early_hazards",
+                "sync_seed",
+            }
+        ),
+        "randomizer",
+    )
+    cfg = RandomizerConfig(configured=True)
+    if "seed" in raw:
+        cfg.seed = parse_randomizer_seed(raw["seed"], "randomizer.seed")
+    if "similar_strength" in raw:
+        cfg.similar_strength = _expect_bool(raw["similar_strength"], "randomizer.similar_strength")
+    if "ban_legendaries" in raw:
+        cfg.ban_legendaries = _expect_bool(raw["ban_legendaries"], "randomizer.ban_legendaries")
+    if "min_catch_rate" in raw:
+        cfg.min_catch_rate = _expect_bool(raw["min_catch_rate"], "randomizer.min_catch_rate")
+    if "ban_early_hazards" in raw:
+        cfg.ban_early_hazards = _expect_bool(raw["ban_early_hazards"], "randomizer.ban_early_hazards")
+    if "sync_seed" in raw:
+        cfg.sync_seed = _expect_bool(raw["sync_seed"], "randomizer.sync_seed")
+    return cfg
+
+
 def parse_config_dict(
     data: Mapping[str, Any],
     *,
@@ -480,11 +557,12 @@ def parse_config_dict(
     if not isinstance(data, Mapping):
         raise ConfigError("TOML root must be a table")
     if section is None:
-        _check_allowed_keys(data, frozenset({"relay", "bridge", "rules"}), "root")
+        _check_allowed_keys(data, frozenset({"relay", "bridge", "rules", "randomizer"}), "root")
 
     relay_cfg = RelayConfig()
     bridge_cfg = BridgeConfig()
     rules_cfg = RulesConfig()
+    randomizer_cfg = RandomizerConfig()
 
     if section in (None, "relay") and "relay" in data:
         relay_cfg = _parse_relay_section(_require_table(data["relay"], "relay"))
@@ -492,11 +570,14 @@ def parse_config_dict(
         bridge_cfg = _parse_bridge_section(_require_table(data["bridge"], "bridge"))
     if section in (None, "bridge") and "rules" in data:
         rules_cfg = _parse_rules_section(_require_table(data["rules"], "rules"))
+    if section in (None, "bridge") and "randomizer" in data:
+        randomizer_cfg = _parse_randomizer_section(_require_table(data["randomizer"], "randomizer"))
 
     return SoulLinkConfig(
         relay=relay_cfg,
         bridge=bridge_cfg,
         rules=rules_cfg,
+        randomizer=randomizer_cfg,
         source_path=source_path,
     )
 
