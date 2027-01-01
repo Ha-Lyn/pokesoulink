@@ -2777,7 +2777,29 @@ int main(void) {
         assert(sSoulLinkState.save.version == SOULLINK_SAVE_VERSION);
         assert(sSoulLinkState.save.randomizerSeed == 0u);
         assert(sSoulLinkState.save.randomizerFlags == RAND_FLAGS_DEFAULT);
+        assert((sSoulLinkState.save.reservedV4 & SL_SAVE_V4_FLAG_ITEMS_INIT) != 0u);
         assert(sSoulLinkState.save.effectiveRuleFlags == SL_RULE_LINKED_ENCOUNTERS);
+    }
+
+    /* 2b. Pre-feature V4 save upgrades to enable RAND_FLAG_ITEMS; explicit opt-out is preserved */
+    {
+        SoulLinkSaveData preV4 = {0};
+        SoulLinkSaveData optOutV4 = {0};
+
+        preV4.magic = SOULLINK_SAVE_MAGIC;
+        preV4.version = SOULLINK_SAVE_VERSION;
+        preV4.localTrainerId = 100u;
+        preV4.randomizerFlags = (u16)(RAND_FLAG_SIMILAR_STRENGTH | RAND_FLAG_MIN_CATCH_RATE | RAND_FLAG_SYNC_SEED);
+        preV4.reservedV4 = 0u;
+        SoulLink_CopyValidatedSave(&preV4);
+        assert((sSoulLinkState.save.randomizerFlags & RAND_FLAG_ITEMS) != 0u);
+        assert((sSoulLinkState.save.reservedV4 & SL_SAVE_V4_FLAG_ITEMS_INIT) != 0u);
+
+        optOutV4 = preV4;
+        optOutV4.reservedV4 = SL_SAVE_V4_FLAG_ITEMS_INIT;
+        SoulLink_CopyValidatedSave(&optOutV4);
+        assert((sSoulLinkState.save.randomizerFlags & RAND_FLAG_ITEMS) == 0u);
+        assert((sSoulLinkState.save.reservedV4 & SL_SAVE_V4_FLAG_ITEMS_INIT) != 0u);
     }
 
     /* 3. Bridge local config (originTrainerId == 0) updates leader seed/flags and triggers sync */
