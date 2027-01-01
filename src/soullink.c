@@ -1027,6 +1027,9 @@ static u16 SoulLink_RandomizerFlagsFromBridge(u32 bridgeFlags) {
     if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_SYNC_SEED) != 0u) {
         flags |= RAND_FLAG_SYNC_SEED;
     }
+    if ((bridgeFlags & SL_BRIDGE_FLAG_RAND_ITEMS) != 0u) {
+        flags |= RAND_FLAG_ITEMS;
+    }
     return flags;
 }
 
