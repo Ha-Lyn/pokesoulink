@@ -449,6 +449,12 @@ enum {
 #define SL_BRIDGE_FLAG_RULE_LINKED_ENCOUNTERS 0x0100u
 #define SL_BRIDGE_FLAG_RULE_DELETE_EXTRA      0x0200u
 #define SL_BRIDGE_FLAG_RULE_LINKED_PARTY      0x0400u
+#define SL_BRIDGE_FLAG_RAND_CONFIG_PRESENT    0x00010000u
+#define SL_BRIDGE_FLAG_RAND_SIMILAR_STRENGTH  0x00020000u
+#define SL_BRIDGE_FLAG_RAND_BAN_LEGENDARIES   0x00040000u
+#define SL_BRIDGE_FLAG_RAND_MIN_CATCH_RATE    0x00080000u
+#define SL_BRIDGE_FLAG_RAND_BAN_EARLY_HAZARDS 0x00100000u
+#define SL_BRIDGE_FLAG_RAND_SYNC_SEED         0x00200000u
 #define SOULLINK_SCAN_INTERVAL_FRAMES      20u
 #define SOULLINK_HEARTBEAT_INTERVAL_FRAMES 180u
 #define SOULLINK_OUTBOX_RETRY_FRAMES       90u
@@ -559,6 +565,7 @@ static void SoulLink_ProcessPendingActions(SaveData *s) { (void)s; }
             "FindPairByPartner",
             "FindPairByLinkId",
             "RuleFlagsFromBridge",
+            "RandomizerFlagsFromBridge",
             "IsLinkLeader",
             "GetEffectiveRuleFlags",
             "IsLinkedEncountersEnabled",
@@ -569,6 +576,7 @@ static void SoulLink_ProcessPendingActions(SaveData *s) { (void)s; }
             "SetEncounterState",
             "SendEncounterSync",
             "SendPartySync",
+            "SendRandomizerSync",
             "AllocLinkId",
             "MarkLocalMonPendingDeath",
             "OnPartnerMonDied",
@@ -2670,3 +2678,123 @@ int main(void) {
 """
         )
         _compile_and_run(code, "linked_party_sync")
+
+    def test_save_v3_to_v4_migration_and_randomizer_sync(self) -> None:
+        """V3->V4 save migration initializes randomizer defaults, and RANDOMIZER_SYNC propagates seed/flags."""
+        source, types, runtime = self._soullink_base_harness()
+        code = (
+            r"""
+#include <assert.h>
+#include <string.h>
+#include <stdint.h>
+#include "constants/map_sections.h"
+#include "constants/battle.h"
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef int16_t s16;
+typedef uint32_t u32;
+typedef int BOOL, SaveData;
+enum {FALSE, TRUE, PLAYER_NAME_LENGTH=7, PARTY_SIZE=6, SPECIES_NONE=0};
+#define MI_CpuClear8(dst,n) memset(dst,0,n)
+#define MI_CpuCopy8(src,dst,n) memcpy(dst,src,n)
+#define SoulLink_MarkDirty() do { sSoulLinkState.saveDirty = TRUE; } while (0)
+"""
+            + types
+            + runtime
+            + r"""
+} SoulLinkRuntimeState;
+static SoulLinkRuntimeState sSoulLinkState;
+static u8 gLastSentType = 0;
+static SoulLinkPayloadRandomizerSync gLastRandPkt;
+static int gRandSentCount = 0;
+
+static BOOL SoulLinkTransport_SendPacket(u8 type, u8 flags, u16 seq, const void *payload, u16 len) {
+    (void)flags; (void)seq;
+    gLastSentType = type;
+    if (type == SL_PKT_RANDOMIZER_SYNC && len == sizeof(SoulLinkPayloadRandomizerSync)) {
+        memcpy(&gLastRandPkt, payload, sizeof(gLastRandPkt));
+        gRandSentCount++;
+    }
+    return TRUE;
+}
+"""
+        )
+        for name in (
+            "AllocTxSeq",
+            "IsLinkLeader",
+            "SendRandomizerSync",
+            "HandleRandomizerSync",
+            "CopyValidatedSave",
+        ):
+            code += _extract_static_fn(source, name)
+        code += _extract_public_fn(source, "void SoulLinkSave_Init(SoulLinkSaveData *data)")
+        code += _extract_public_fn(source, "u32 SoulLink_GetRandomizerSeed(void)")
+        code += _extract_public_fn(source, "u16 SoulLink_GetRandomizerFlags(void)")
+        code += r"""
+int main(void) {
+    /* 1. V3 -> V4 migration initializes default randomizer flags and zero seed */
+    {
+        SoulLinkSaveData v3 = {0};
+        v3.magic = SOULLINK_SAVE_MAGIC;
+        v3.version = SOULLINK_SAVE_VERSION_V3;
+        v3.localTrainerId = 100u;
+        v3.localNextEventSeq = 5u;
+        v3.nextLinkId = 3u;
+        v3.effectiveRuleFlags = SL_RULE_LINKED_ENCOUNTERS;
+        SoulLink_CopyValidatedSave(&v3);
+        assert(sSoulLinkState.save.version == SOULLINK_SAVE_VERSION);
+        assert(sSoulLinkState.save.randomizerSeed == 0u);
+        assert(sSoulLinkState.save.randomizerFlags == RAND_FLAGS_DEFAULT);
+        assert(sSoulLinkState.save.effectiveRuleFlags == SL_RULE_LINKED_ENCOUNTERS);
+    }
+
+    /* 2. Bridge local config (originTrainerId == 0) updates leader seed/flags and triggers sync */
+    {
+        SoulLinkPayloadRandomizerSync bridgeCfg = {0};
+        sSoulLinkState.initialized = TRUE;
+        sSoulLinkState.partnerOnline = 1u;
+        sSoulLinkState.save.localTrainerId = 100u;
+        sSoulLinkState.save.partnerTrainerId = 200u; /* local < partner => leader */
+        bridgeCfg.randomizerSeed = 0x1234ABCDu;
+        bridgeCfg.randomizerFlags = (u16)(RAND_FLAG_SIMILAR_STRENGTH | RAND_FLAG_BAN_LEGENDARIES | RAND_FLAG_SYNC_SEED);
+        bridgeCfg.originTrainerId = 0u;
+        SoulLink_HandleRandomizerSync((const u8 *)&bridgeCfg, sizeof(bridgeCfg));
+
+        assert(SoulLink_GetRandomizerSeed() == 0x1234ABCDu);
+        assert(SoulLink_GetRandomizerFlags() == bridgeCfg.randomizerFlags);
+        assert(sSoulLinkState.randomizerSyncPending == TRUE);
+
+        assert(SoulLink_SendRandomizerSync() == TRUE);
+        assert(gRandSentCount == 1);
+        assert(gLastSentType == SL_PKT_RANDOMIZER_SYNC);
+        assert(gLastRandPkt.randomizerSeed == 0x1234ABCDu);
+        assert(gLastRandPkt.randomizerFlags == bridgeCfg.randomizerFlags);
+        assert(gLastRandPkt.originTrainerId == 100u);
+    }
+
+    /* 3. Partner (non-leader) adopts leader's seed + flags when RAND_FLAG_SYNC_SEED is set */
+    {
+        SoulLinkSave_Init(&sSoulLinkState.save);
+        sSoulLinkState.save.localTrainerId = 200u;
+        sSoulLinkState.save.partnerTrainerId = 100u; /* local > partner => non-leader */
+        sSoulLinkState.save.randomizerSeed = 0xCAFEBABEu;
+        SoulLink_HandleRandomizerSync((const u8 *)&gLastRandPkt, sizeof(gLastRandPkt));
+        assert(SoulLink_GetRandomizerSeed() == 0x1234ABCDu);
+        assert(SoulLink_GetRandomizerFlags() == gLastRandPkt.randomizerFlags);
+    }
+
+    /* 4. Partner preserves own seed when leader disables RAND_FLAG_SYNC_SEED */
+    {
+        SoulLinkPayloadRandomizerSync indep = {0};
+        sSoulLinkState.save.randomizerSeed = 0xDEADBEEFu;
+        indep.randomizerSeed = 0x11112222u;
+        indep.randomizerFlags = RAND_FLAG_MIN_CATCH_RATE; /* sync_seed OFF */
+        indep.originTrainerId = 100u;
+        SoulLink_HandleRandomizerSync((const u8 *)&indep, sizeof(indep));
+        assert(SoulLink_GetRandomizerSeed() == 0xDEADBEEFu);
+        assert(SoulLink_GetRandomizerFlags() == RAND_FLAG_MIN_CATCH_RATE);
+    }
+    return 0;
+}
+"""
+        _compile_and_run(code, "save_v3_v4_randomizer_sync")
