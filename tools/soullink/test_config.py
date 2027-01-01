@@ -345,6 +345,7 @@ similar_strength = true
 min_catch_rate = false
 ban_legendaries = true
 ban_early_hazards = true
+randomize_items = false
 """,
                 encoding="utf-8",
             )
@@ -356,6 +357,7 @@ ban_early_hazards = true
             self.assertFalse(loaded.randomizer.min_catch_rate)
             self.assertTrue(loaded.randomizer.ban_legendaries)
             self.assertTrue(loaded.randomizer.ban_early_hazards)
+            self.assertFalse(loaded.randomizer.randomize_items)
 
             # Same string seed must always hash deterministically to the same u32
             loaded_again = load_config(cfg_path)
@@ -370,6 +372,7 @@ ban_early_hazards = true
                     "0x1234ABCD",
                     "--randomizer-sync-seed",
                     "--no-randomizer-ban-legendaries",
+                    "--randomizer-items",
                 ]
             )
             self.assertTrue(args.randomizer_configured)
@@ -377,6 +380,7 @@ ban_early_hazards = true
             self.assertTrue(args.randomizer_sync_seed)
             self.assertFalse(args.randomizer_ban_legendaries)
             self.assertTrue(args.randomizer_ban_early_hazards)
+            self.assertTrue(args.randomizer_items)
 
             # Without [randomizer] or CLI flags, randomizer_configured stays False with defaults
             plain_args = parse_bridge_args(["--no-config"])
@@ -387,6 +391,7 @@ ban_early_hazards = true
             self.assertTrue(plain_args.randomizer_sync_seed)
             self.assertFalse(plain_args.randomizer_ban_legendaries)
             self.assertFalse(plain_args.randomizer_ban_early_hazards)
+            self.assertTrue(plain_args.randomizer_items)
 
             # Zero-padded decimal strings parse as base-10 integers matching decimal/hex equivalents
             dec_args = parse_bridge_args(["--no-config", "--randomizer-seed", "0123"])

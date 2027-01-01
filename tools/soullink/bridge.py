@@ -45,6 +45,7 @@ try:
         SL_BRIDGE_FLAG_RAND_BAN_EARLY_HAZARDS,
         SL_BRIDGE_FLAG_RAND_BAN_LEGENDARIES,
         SL_BRIDGE_FLAG_RAND_CONFIG_PRESENT,
+        SL_BRIDGE_FLAG_RAND_ITEMS,
         SL_BRIDGE_FLAG_RAND_MIN_CATCH_RATE,
         SL_BRIDGE_FLAG_RAND_SIMILAR_STRENGTH,
         SL_BRIDGE_FLAG_RAND_SYNC_SEED,
@@ -76,6 +77,7 @@ try:
         SL_PKT_RELAY_STATUS,
         SL_RAND_FLAG_BAN_EARLY_HAZARDS,
         SL_RAND_FLAG_BAN_LEGENDARIES,
+        SL_RAND_FLAG_ITEMS,
         SL_RAND_FLAG_MIN_CATCH_RATE,
         SL_RAND_FLAG_SIMILAR_STRENGTH,
         SL_RAND_FLAG_SYNC_SEED,
@@ -113,6 +115,7 @@ except ImportError:
         SL_BRIDGE_FLAG_RAND_BAN_EARLY_HAZARDS,
         SL_BRIDGE_FLAG_RAND_BAN_LEGENDARIES,
         SL_BRIDGE_FLAG_RAND_CONFIG_PRESENT,
+        SL_BRIDGE_FLAG_RAND_ITEMS,
         SL_BRIDGE_FLAG_RAND_MIN_CATCH_RATE,
         SL_BRIDGE_FLAG_RAND_SIMILAR_STRENGTH,
         SL_BRIDGE_FLAG_RAND_SYNC_SEED,
@@ -144,6 +147,7 @@ except ImportError:
         SL_PKT_RELAY_STATUS,
         SL_RAND_FLAG_BAN_EARLY_HAZARDS,
         SL_RAND_FLAG_BAN_LEGENDARIES,
+        SL_RAND_FLAG_ITEMS,
         SL_RAND_FLAG_MIN_CATCH_RATE,
         SL_RAND_FLAG_SIMILAR_STRENGTH,
         SL_RAND_FLAG_SYNC_SEED,
@@ -817,6 +821,7 @@ class SoulLinkBridge:
         randomizer_min_catch_rate: bool = True,
         randomizer_ban_early_hazards: bool = False,
         randomizer_sync_seed: bool = True,
+        randomizer_items: bool = True,
         ssl_context: Optional[ssl.SSLContext] = None,
     ) -> None:
         self.backend = backend
@@ -844,6 +849,7 @@ class SoulLinkBridge:
         self.randomizer_min_catch_rate = bool(randomizer_min_catch_rate)
         self.randomizer_ban_early_hazards = bool(randomizer_ban_early_hazards)
         self.randomizer_sync_seed = bool(randomizer_sync_seed)
+        self.randomizer_items = bool(randomizer_items)
 
         self._running = False
         self._stop_event = asyncio.Event()
@@ -905,6 +911,8 @@ class SoulLinkBridge:
             flags |= SL_RAND_FLAG_BAN_EARLY_HAZARDS
         if self.randomizer_sync_seed:
             flags |= SL_RAND_FLAG_SYNC_SEED
+        if self.randomizer_items:
+            flags |= SL_RAND_FLAG_ITEMS
         return flags
 
     def _current_bridge_flags(self) -> int:
@@ -931,6 +939,8 @@ class SoulLinkBridge:
                 flags |= SL_BRIDGE_FLAG_RAND_BAN_EARLY_HAZARDS
             if self.randomizer_sync_seed:
                 flags |= SL_BRIDGE_FLAG_RAND_SYNC_SEED
+            if self.randomizer_items:
+                flags |= SL_BRIDGE_FLAG_RAND_ITEMS
         return flags
 
     def _inject_randomizer_config(self) -> None:
@@ -1790,6 +1800,12 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         help="Sync the leader's randomizer seed to the partner (default: enabled)",
     )
     parser.add_argument(
+        "--randomizer-items",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Randomize field items (item balls and hidden items) on ROMs built with RANDOMIZER_ITEMS=1 (default: enabled)",
+    )
+    parser.add_argument(
         "-v",
         "--verbose",
         action="store_true",
@@ -1816,6 +1832,7 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
             args.randomizer_min_catch_rate,
             args.randomizer_ban_early_hazards,
             args.randomizer_sync_seed,
+            args.randomizer_items,
         )
     )
     args.randomizer_configured = rand_cfg.configured or cli_rand_set
@@ -1850,6 +1867,11 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         args.randomizer_sync_seed
         if args.randomizer_sync_seed is not None
         else rand_cfg.sync_seed
+    )
+    args.randomizer_items = (
+        args.randomizer_items
+        if args.randomizer_items is not None
+        else rand_cfg.randomize_items
     )
     args.config = str(loaded.source_path) if loaded.source_path is not None else None
     args.relay = args.relay if args.relay is not None else bridge_cfg.relay
@@ -1930,6 +1952,7 @@ async def _run_cli(args: argparse.Namespace) -> None:
         randomizer_min_catch_rate=args.randomizer_min_catch_rate,
         randomizer_ban_early_hazards=args.randomizer_ban_early_hazards,
         randomizer_sync_seed=args.randomizer_sync_seed,
+        randomizer_items=args.randomizer_items,
         ssl_context=ssl_context,
     )
     await bridge.start()

@@ -113,6 +113,7 @@ class RandomizerConfig:
     min_catch_rate: bool = True
     ban_early_hazards: bool = False
     sync_seed: bool = True
+    randomize_items: bool = True
     configured: bool = False
 
 
@@ -533,6 +534,7 @@ def _parse_randomizer_section(raw: Mapping[str, Any]) -> RandomizerConfig:
                 "min_catch_rate",
                 "ban_early_hazards",
                 "sync_seed",
+                "randomize_items",
             }
         ),
         "randomizer",
@@ -550,6 +552,8 @@ def _parse_randomizer_section(raw: Mapping[str, Any]) -> RandomizerConfig:
         cfg.ban_early_hazards = _expect_bool(raw["ban_early_hazards"], "randomizer.ban_early_hazards")
     if "sync_seed" in raw:
         cfg.sync_seed = _expect_bool(raw["sync_seed"], "randomizer.sync_seed")
+    if "randomize_items" in raw:
+        cfg.randomize_items = _expect_bool(raw["randomize_items"], "randomizer.randomize_items")
     return cfg
 
 
