@@ -120,7 +120,14 @@ nav a:hover { text-decoration: underline; }
 .party button:focus-visible { outline-offset: -3px; }
 .party span { font-size: min(14px, 4.4cqw); }
 .party small { font-size: 13px; }
-.party img { position: absolute; right: 1px; bottom: 9px; image-rendering: pixelated; transition: filter 0.3s, opacity 0.3s; }
+.party img { position: absolute; right: 1px; bottom: 9px; image-rendering: pixelated; object-fit: none; object-position: 0 0; transition: filter 0.3s, opacity 0.3s; }
+/* Same as the game's party menu (src/party_menu_sprites.c, full HP): two frames, 4 ticks each at 30 fps,
+   drawn 3px up and then 1px down. */
+.party button:enabled:is(:hover, :focus-visible) img { animation: selected 0.2667s step-end infinite; }
+@keyframes selected {
+  0% { object-position: 0 0; translate: 0 -3px; }
+  50% { object-position: 0 -32px; translate: 0 1px; }
+}
 .party .fainted img { filter: grayscale(1); }
 .party .released img { opacity: 0.3; transition-delay: 0.7s; }
 .party i { height: 5px; border-radius: 3px; background: #b9aec4; overflow: hidden; }
