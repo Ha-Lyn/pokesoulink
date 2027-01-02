@@ -1,0 +1,3 @@
+# CI runs clang-format on every changed file it supports, including JavaScript.
+DisableFormat: true
+SortIncludes: Never
