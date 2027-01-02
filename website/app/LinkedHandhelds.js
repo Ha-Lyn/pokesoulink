@@ -1,12 +1,20 @@
 "use client";
 
 import { useState } from "react";
+import cyndaquil from "./sprites/cyndaquil.png";
+import gastly from "./sprites/gastly.png";
+import geodude from "./sprites/geodude.png";
+import pidgey from "./sprites/pidgey.png";
+import rattata from "./sprites/rattata.png";
+import sentret from "./sprites/sentret.png";
+import totodile from "./sprites/totodile.png";
+import zubat from "./sprites/zubat.png";
 
 const PAIRS = [
-  { met: "Starter", gold: ["Cyndaquil", 14], silver: ["Totodile", 15] },
-  { met: "Route 29", gold: ["Sentret", 9], silver: ["Pidgey", 11] },
-  { met: "Sprout Tower", gold: ["Gastly", 12], silver: ["Rattata", 12] },
-  { met: "Union Cave", gold: ["Geodude", 13], silver: ["Zubat", 13] },
+  { met: "Starter", gold: ["Cyndaquil", 14, cyndaquil], silver: ["Totodile", 15, totodile] },
+  { met: "Route 29", gold: ["Sentret", 9, sentret], silver: ["Pidgey", 11, pidgey] },
+  { met: "Sprout Tower", gold: ["Gastly", 12, gastly], silver: ["Rattata", 12, rattata] },
+  { met: "Union Cave", gold: ["Geodude", 13, geodude], silver: ["Zubat", 13, zubat] },
 ];
 const CORD =
   "M0 30C80 30 110 82 170 64 218 48 228 8 200 8S182 48 230 64C290 82 320 30 400 30";
@@ -15,14 +23,14 @@ const START = { 1: "gold" };
 
 function DayScene() {
   return (
-    <svg viewBox="0 0 256 150" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <svg viewBox="0 -42 256 192" aria-hidden="true">
       <defs>
         <linearGradient id="day" x2="0" y2="1">
           <stop stopColor="#f58f5b" />
           <stop offset="1" stopColor="#ffdf94" />
         </linearGradient>
       </defs>
-      <path fill="url(#day)" d="M0 0h256v150H0z" />
+      <path fill="url(#day)" d="M0-42h256v192H0z" />
       <circle cx="74" cy="66" r="25" fill="#fff3c9" />
       <path fill="#dd7d5c" d="M0 100C40 66 78 76 116 94s88-30 140-12v68H0z" />
       <g fill="#6f2c3f">
@@ -38,14 +46,14 @@ function DayScene() {
 
 function NightScene() {
   return (
-    <svg viewBox="0 0 256 150" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+    <svg viewBox="0 -42 256 192" aria-hidden="true">
       <defs>
         <linearGradient id="night" x2="0" y2="1">
           <stop stopColor="#27215c" />
           <stop offset="1" stopColor="#7f8fd0" />
         </linearGradient>
       </defs>
-      <path fill="url(#night)" d="M0 0h256v150H0z" />
+      <path fill="url(#night)" d="M0-42h256v192H0z" />
       <circle cx="182" cy="44" r="22" fill="#f1f4ff" />
       <path fill="#cfd7f3" d="M196 27a22 22 0 1 1-31 31 24 24 0 0 0 31-31z" />
       <path fill="#fff" d="M38 24h3v3h-3zM84 44h2v2h-2zM112 18h3v3h-3zM230 22h2v2h-2zM20 62h2v2h-2zM138 56h2v2h-2z" />
@@ -62,16 +70,19 @@ function Handheld({ side, title, lost, onFaint }) {
   return (
     <section className={`handheld ${side}`} aria-label={`${title} party`}>
       <div className="lid">
+        <i className="speaker" />
         <div className="screen scene">
           {side === "gold" ? <DayScene /> : <NightScene />}
           <p>{title}</p>
         </div>
+        <i className="speaker" />
       </div>
       <div className="hinge" />
       <div className="base">
+        <i className="pad" />
         <ul className="screen party">
           {PAIRS.map((pair, i) => {
-            const [name, level] = pair[side];
+            const [name, level, sprite] = pair[side];
             const state = !lost[i] ? "alive" : lost[i] === side ? "fainted" : "released";
             return (
               <li key={name}>
@@ -82,7 +93,8 @@ function Handheld({ side, title, lost, onFaint }) {
                   aria-label={state === "alive" ? `Make ${name} faint` : `${name}, ${state}`}
                 >
                   <span>{name}</span>
-                  <small>{state === "alive" ? `Lv ${level}` : state}</small>
+                  <small>{{ alive: `Lv ${level}`, fainted: "KO", released: "Gone" }[state]}</small>
+                  <img src={sprite.src} width="32" height="32" alt="" />
                   <i><b /></i>
                 </button>
               </li>
@@ -90,8 +102,8 @@ function Handheld({ side, title, lost, onFaint }) {
           })}
         </ul>
         <div className="keys" aria-hidden="true">
-          <i className="pad" />
-          <i className="dots" />
+          <i>X</i><i>Y</i><i>A</i><i>B</i>
+          <b>Start</b><b>Select</b>
         </div>
       </div>
     </section>
